@@ -1,0 +1,178 @@
+package com.example.stickers
+
+import android.graphics.*
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.io.*
+import kotlin.math.abs
+import kotlin.math.ln
+
+const val W = 2349
+const val H = 1568
+private val COLS = intArrayOf(582, 1019, 1455, 1892)
+
+class Feat(val pix: IntArray, val mask: BooleanArray, val ratio: Float)
+class Item(val price: Double, val feat: Feat)
+
+private fun diff(a: Int, b: Int) = abs(Color.red(a) - Color.red(b)) +
+    abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))
+
+/** Отделяет наклейку от фона и приводит к размеру 48x48 */
+fun features(src: Bitmap, left: Int, top: Int, w: Int, h: Int): Feat? {
+    val p = IntArray(w * h)
+    src.getPixels(p, 0, w, left, top, w, h)
+    val border = p.indices.filter { it < w || it >= w * (h - 1) || it % w == 0 || it % w == w - 1 }
+    fun median(f: (Int) -> Int) = border.map { f(p[it]) }.sorted()[border.size / 2]
+    val bg = Color.rgb(median(Color::red), median(Color::green), median(Color::blue))
+    val fg = BooleanArray(w * h) { diff(p[it], bg) > 70 }
+
+    val seen = BooleanArray(w * h)
+    fun flood(start: Int, value: (Int) -> Boolean): List<Int> {
+        if (seen[start] || !value(start)) return emptyList()
+        val list = mutableListOf(start)
+        seen[start] = true
+        var n = 0
+        while (n < list.size) {
+            val i = list[n++]
+            for (j in intArrayOf(i - 1, i + 1, i - w, i + w)) {
+                if (j < 0 || j >= w * h || abs(j % w - i % w) > 1) continue
+                if (!seen[j] && value(j)) { seen[j] = true; list.add(j) }
+            }
+        }
+        return list
+    }
+    border.forEach { i -> flood(i) { !fg[it] } }
+    val inside = BooleanArray(w * h) { !seen[it] }
+    seen.fill(false)
+
+    val keep = BooleanArray(w * h)
+    var x1 = w; var y1 = h; var x2 = -1; var y2 = -1
+    for (i in p.indices) {
+        val part = flood(i) { inside[it] }
+        if (part.size < 20) continue
+        for (j in part) {
+            keep[j] = true
+            x1 = minOf(x1, j % w); x2 = maxOf(x2, j % w)
+            y1 = minOf(y1, j / w); y2 = maxOf(y2, j / w)
+        }
+    }
+    val bw = x2 - x1 + 1
+    val bh = y2 - y1 + 1
+    if (bw < 20 || bh < 15) return null
+
+    val crop = Bitmap.createBitmap(src, left + x1, top + y1, bw, bh)
+    val pix = IntArray(48 * 48)
+    Bitmap.createScaledBitmap(crop, 48, 48, true).getPixels(pix, 0, 48, 0, 0, 48, 48)
+    val mask = BooleanArray(48 * 48) { keep[(y1 + it / 48 * bh / 48) * w + x1 + it % 48 * bw / 48] }
+    return Feat(pix, mask, bw.toFloat() / bh)
+}
+
+fun match(f: Feat, db: Map<String, Item>): Double? {
+    var best = 1e9
+    var price: Double? = null
+    for (item in db.values) {
+        val t = item.feat
+        var both = 0; var union = 0; var sum = 0
+        for (i in f.pix.indices) {
+            if (f.mask[i] || t.mask[i]) union++
+            if (f.mask[i] && t.mask[i]) { both++; sum += diff(f.pix[i], t.pix[i]) }
+        }
+        if (both == 0) continue
+        val score = sum / (3.0 * both) + 100 * (1 - both.toDouble() / union) +
+            40 * abs(ln(f.ratio / t.ratio))
+        if (score < best) { best = score; price = item.price }
+    }
+    return if (best < 75) price else null
+}
+
+private val reader = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+private fun read(b: Bitmap) = Tasks.await(reader.process(InputImage.fromBitmap(b, 0)))
+
+/** Жёлтые цифры цены без значка G, чёрным по белому */
+private fun digits(img: Bitmap, left: Int, top: Int): Bitmap? {
+    val w = 200; val h = 50
+    val p = IntArray(w * h)
+    img.getPixels(p, 0, w, left, top, w, h)
+    val hsv = FloatArray(3)
+    val gold = BooleanArray(w * h) {
+        Color.colorToHSV(p[it], hsv)
+        hsv[0] in 20f..60f && hsv[1] in 0.23f..0.8f && hsv[2] > 0.55f
+    }
+    val xs = (0 until w).filter { x -> (0 until h).any { gold[it * w + x] } }
+    val gap = (1 until xs.size).firstOrNull { xs[it] - xs[it - 1] > 3 } ?: return null
+    val start = maxOf(xs[gap] - 3, 0)
+    val end = minOf(xs.last() + 4, w)
+    val out = IntArray(w * h) {
+        val x = it % w + start
+        if (x < end && gold[it / w * w + x]) Color.BLACK else Color.WHITE
+    }
+    return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+}
+
+/** Запоминает наклейки со страницы рынка, возвращает число найденных названий */
+fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Int {
+    val words = read(img).textBlocks.flatMap { it.lines }.flatMap { it.elements }
+        .filter { it.boundingBox != null }
+    val cards = mutableListOf<Triple<String, Feat, Bitmap>>()
+    var found = 0
+    for (word in words) {
+        if (!word.text.startsWith("Stick", true)) continue
+        val box = word.boundingBox!!
+        val y = box.centerY()
+        val col = COLS.minByOrNull { abs(it + 10 - box.left) }!!
+        if (abs(col + 10 - box.left) > 60) continue
+        found++
+        if (y - 248 < 127 || y + 76 > H) continue
+        var name = words.filter {
+            val b = it.boundingBox!!
+            abs(b.centerY() - y) < 15 && b.left >= col && b.left < col + 420
+        }.sortedBy { it.boundingBox!!.left }.joinToString(" ") { it.text }
+        val feat = features(img, col + 8, y - 245, 406, 217) ?: continue
+        val price = digits(img, col + 220, y + 26) ?: continue
+        // обрезанные названия различаем по форме
+        if (name.endsWith("...") || name.endsWith("…")) name += " %.1f".format(feat.ratio)
+        cards.add(Triple(name, feat, price))
+    }
+    if (cards.isEmpty()) return found
+
+    val strip = Bitmap.createBitmap(500, 130 * cards.size, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(strip)
+    canvas.drawColor(Color.WHITE)
+    cards.forEachIndexed { i, c ->
+        canvas.drawBitmap(c.third, null, Rect(50, 130 * i + 15, 450, 130 * i + 115), null)
+    }
+    for (line in read(strip).textBlocks.flatMap { it.lines }) {
+        val i = (line.boundingBox ?: continue).centerY() / 130
+        val text = line.text.replace(" ", "").replace(',', '.').replace('O', '0')
+        if (i in cards.indices && text.matches(Regex("\\d+\\.\\d\\d")))
+            db[cards[i].first] = Item(text.toDouble(), cards[i].second)
+    }
+    return found
+}
+
+fun save(file: File, db: Map<String, Item>) = DataOutputStream(file.outputStream().buffered()).use { o ->
+    o.writeInt(db.size)
+    for ((name, item) in db) {
+        o.writeUTF(name); o.writeDouble(item.price); o.writeFloat(item.feat.ratio)
+        item.feat.pix.forEach { o.writeInt(it) }
+        item.feat.mask.forEach { o.writeBoolean(it) }
+    }
+}
+
+fun load(file: File): MutableMap<String, Item> {
+    val db = mutableMapOf<String, Item>()
+    if (!file.exists()) return db
+    DataInputStream(file.inputStream().buffered()).use { s ->
+        repeat(s.readInt()) {
+            val name = s.readUTF()
+            val price = s.readDouble()
+            val ratio = s.readFloat()
+            val pix = IntArray(2304) { s.readInt() }
+            val mask = BooleanArray(2304) { s.readBoolean() }
+            db[name] = Item(price, Feat(pix, mask, ratio))
+        }
+    }
+    return db
+}
