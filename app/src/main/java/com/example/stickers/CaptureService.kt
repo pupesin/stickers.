@@ -174,7 +174,7 @@ class CaptureService : Service() {
             }
             if (run > 70) {
                 val cy = y - run / 2
-                val found = intArrayOf(1490, 1558, 1627, 1695)
+                val found = listOf(1490, 1558, 1627, 1695)
                     .mapNotNull { x -> features(img, x - 34, cy - 34, 68, 68) }
                     .map { match(it, db) }
                 if (found.isNotEmpty()) {
