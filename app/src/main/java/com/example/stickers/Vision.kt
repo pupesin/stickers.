@@ -15,6 +15,8 @@ private val COLS = intArrayOf(582, 1019, 1455, 1892)
 
 class Feat(val pix: IntArray, val mask: BooleanArray, val ratio: Float)
 class Item(val price: Double, val feat: Feat)
+class Mark(val x: Int, val y: Int, val known: Boolean)
+class Scan(val found: Int, val added: Int, val marks: List<Mark>)
 
 private fun diff(a: Int, b: Int) = abs(Color.red(a) - Color.red(b)) +
     abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))
@@ -111,11 +113,13 @@ private fun digits(img: Bitmap, left: Int, top: Int): Bitmap? {
     return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
 }
 
-/** Запоминает наклейки со страницы рынка, возвращает число найденных названий */
-fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Int {
+/** Запоминает наклейки со страницы рынка и отмечает, какие уже известны */
+fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Scan {
     val words = read(img).textBlocks.flatMap { it.lines }.flatMap { it.elements }
         .filter { it.boundingBox != null }
     val cards = mutableListOf<Triple<String, Feat, Bitmap>>()
+    val seenCards = mutableListOf<Triple<String, Int, Int>>()
+    val before = db.size
     var found = 0
     for (word in words) {
         if (!word.text.startsWith("Stick", true)) continue
@@ -124,32 +128,42 @@ fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Int {
         val col = COLS.minByOrNull { abs(it + 10 - box.left) }!!
         if (abs(col + 10 - box.left) > 60) continue
         found++
-        if (y - 248 < 127 || y + 76 > H) continue
         var name = words.filter {
             val b = it.boundingBox!!
             abs(b.centerY() - y) < 15 && b.left >= col && b.left < col + 420
         }.sortedBy { it.boundingBox!!.left }.joinToString(" ") { it.text }
-        val feat = features(img, col + 8, y - 245, 406, 217) ?: continue
+        val visible = y - 248 >= 127 && y + 76 <= H
+        val feat = if (visible) features(img, col + 8, y - 245, 406, 217) else null
+        val cut = name.endsWith("...") || name.endsWith("…")
+        if (y + 75 <= H) seenCards.add(Triple(name, col + 230, y + 52))
+        if (feat == null) continue
         val price = digits(img, col + 220, y + 26) ?: continue
         // обрезанные названия различаем по форме
-        if (name.endsWith("...") || name.endsWith("…")) name += " %.1f".format(feat.ratio)
+        if (cut) name += " %.1f".format(feat.ratio)
         cards.add(Triple(name, feat, price))
     }
-    if (cards.isEmpty()) return found
 
-    val strip = Bitmap.createBitmap(500, 130 * cards.size, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(strip)
-    canvas.drawColor(Color.WHITE)
-    cards.forEachIndexed { i, c ->
-        canvas.drawBitmap(c.third, null, Rect(50, 130 * i + 15, 450, 130 * i + 115), null)
+    if (cards.isNotEmpty()) {
+        val strip = Bitmap.createBitmap(500, 130 * cards.size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(strip)
+        canvas.drawColor(Color.WHITE)
+        cards.forEachIndexed { i, c ->
+            canvas.drawBitmap(c.third, null, Rect(50, 130 * i + 15, 450, 130 * i + 115), null)
+        }
+        for (line in read(strip).textBlocks.flatMap { it.lines }) {
+            val i = (line.boundingBox ?: continue).centerY() / 130
+            val text = line.text.replace(" ", "").replace(',', '.').replace('O', '0')
+            if (i in cards.indices && text.matches(Regex("\\d+\\.\\d\\d")))
+                db[cards[i].first] = Item(text.toDouble(), cards[i].second)
+        }
     }
-    for (line in read(strip).textBlocks.flatMap { it.lines }) {
-        val i = (line.boundingBox ?: continue).centerY() / 130
-        val text = line.text.replace(" ", "").replace(',', '.').replace('O', '0')
-        if (i in cards.indices && text.matches(Regex("\\d+\\.\\d\\d")))
-            db[cards[i].first] = Item(text.toDouble(), cards[i].second)
+
+    val marks = seenCards.map { (name, x, y) ->
+        val cut = name.endsWith("...") || name.endsWith("…")
+        val known = db.containsKey(name) || (cut && db.keys.any { it.startsWith("$name ") })
+        Mark(x, y, known)
     }
-    return found
+    return Scan(found, db.size - before, marks)
 }
 
 fun save(file: File, db: Map<String, Item>) = DataOutputStream(file.outputStream().buffered()).use { o ->
