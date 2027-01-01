@@ -11,24 +11,47 @@ import kotlin.math.ln
 
 const val W = 2349
 const val H = 1568
-val COLS = intArrayOf(582, 1019, 1455, 1892)
+private val COLS = intArrayOf(582, 1019, 1455, 1892)
 
 class Feat(val pix: IntArray, val mask: BooleanArray, val ratio: Float)
 class Item(val price: Double, val feat: Feat)
-data class Mark(val x: Int, val y: Int, val known: Boolean)
+class Mark(val x: Int, val y: Int, val known: Boolean)
 class Scan(val found: Int, val added: Int, val marks: List<Mark>)
+class Guess(val min: Double, val max: Double)
 
 private fun diff(a: Int, b: Int) = abs(Color.red(a) - Color.red(b)) +
     abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))
 
-/** Отделяет наклейку от фона и приводит к размеру 48x48 */
+/** Тень это тот же фон, только темнее */
+private fun isShadow(c: Int, bg: Int): Boolean {
+    val k = (Color.red(c) + Color.green(c) + Color.blue(c)).toFloat() /
+        maxOf(1, Color.red(bg) + Color.green(bg) + Color.blue(bg))
+    if (k < 0.4f || k > 0.97f) return false
+    return abs(Color.red(c) - Color.red(bg) * k) + abs(Color.green(c) - Color.green(bg) * k) +
+        abs(Color.blue(c) - Color.blue(bg) * k) < 24
+}
+
+private fun blur(p: IntArray) = IntArray(p.size) { i ->
+    var r = 0; var g = 0; var b = 0; var n = 0
+    for (dy in -1..1) for (dx in -1..1) {
+        val x = i % 48 + dx
+        val y = i / 48 + dy
+        if (x in 0..47 && y in 0..47) {
+            val c = p[y * 48 + x]
+            r += Color.red(c); g += Color.green(c); b += Color.blue(c); n++
+        }
+    }
+    Color.rgb(r / n, g / n, b / n)
+}
+
+/** Отделяет наклейку от фона и тени, приводит к размеру 48x48 */
 fun features(src: Bitmap, left: Int, top: Int, w: Int, h: Int): Feat? {
     val p = IntArray(w * h)
     src.getPixels(p, 0, w, left, top, w, h)
     val border = p.indices.filter { it < w || it >= w * (h - 1) || it % w == 0 || it % w == w - 1 }
     fun median(f: (Int) -> Int) = border.map { f(p[it]) }.sorted()[border.size / 2]
     val bg = Color.rgb(median(Color::red), median(Color::green), median(Color::blue))
-    val fg = BooleanArray(w * h) { diff(p[it], bg) > 70 }
+    val fg = BooleanArray(w * h) { diff(p[it], bg) > 70 && !isShadow(p[it], bg) }
 
     val seen = BooleanArray(w * h)
     fun flood(start: Int, value: (Int) -> Boolean): List<Int> {
@@ -64,11 +87,13 @@ fun features(src: Bitmap, left: Int, top: Int, w: Int, h: Int): Feat? {
     val bh = y2 - y1 + 1
     if (bw < 20 || bh < 15) return null
 
-    val crop = Bitmap.createBitmap(src, left + x1, top + y1, bw, bh)
+    var crop = Bitmap.createBitmap(src, left + x1, top + y1, bw, bh)
+    while (crop.width > 96 && crop.height > 96)
+        crop = Bitmap.createScaledBitmap(crop, crop.width / 2, crop.height / 2, true)
     val pix = IntArray(48 * 48)
     Bitmap.createScaledBitmap(crop, 48, 48, true).getPixels(pix, 0, 48, 0, 0, 48, 48)
     val mask = BooleanArray(48 * 48) { keep[(y1 + it / 48 * bh / 48) * w + x1 + it % 48 * bw / 48] }
-    return Feat(pix, mask, bw.toFloat() / bh)
+    return Feat(blur(pix), mask, bw.toFloat() / bh)
 }
 
 /** Чем меньше число, тем больше похожи картинки */
@@ -82,32 +107,19 @@ private fun score(f: Feat, t: Feat): Double {
     return sum / (3.0 * both) + 100 * (1 - both.toDouble() / union) + 40 * abs(ln(f.ratio / t.ratio))
 }
 
-fun match(f: Feat, db: Map<String, Item>): Double? {
-    var best = 1e9
-    var price: Double? = null
-    for (item in db.values) {
-        val s = score(f, item.feat)
-        if (s < best) { best = s; price = item.price }
-    }
-    return if (best < 75) price else null
+/** Если похожих наклеек несколько, возвращает разброс их цен */
+fun match(f: Feat, db: Map<String, Item>): Guess? {
+    val all = db.values.map { score(f, it.feat) to it.price }
+    val best = all.minOfOrNull { it.first } ?: return null
+    if (best >= 75) return null
+    val close = all.filter { it.first <= best + 5 }.map { it.second }
+    return Guess(close.minOf { it }, close.maxOf { it })
 }
 
 private fun norm(name: String) = name
     .replace(Regex(" \\d[.,]\\d( #\\d+)?$| #\\d+$"), "")
     .lowercase().filter { it.isLetterOrDigit() }
     .replace('0', 'o').replace('1', 'i').replace('l', 'i')
-
-private fun distance(a: String, b: String): Int {
-    var row = IntArray(b.length + 1) { it }
-    for (i in 1..a.length) {
-        val next = IntArray(b.length + 1)
-        next[0] = i
-        for (j in 1..b.length) next[j] = minOf(next[j - 1] + 1, row[j] + 1,
-            row[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1)
-        row = next
-    }
-    return row[b.length]
-}
 
 private fun isCut(name: String) = name.contains("...") || name.contains("…")
 
@@ -116,9 +128,7 @@ private fun put(db: MutableMap<String, Item>, name: String, item: Item): Boolean
     val n = norm(name)
     val old = db.entries.firstOrNull { (key, value) ->
         val s = score(item.feat, value.feat)
-        val m = norm(key)
-        (m == n && (!isCut(name) || s < 20)) ||
-            (s < 10 && (value.price == item.price || distance(m, n) <= 3))
+        (norm(key) == n && (!isCut(name) || s < 15)) || (s < 5 && value.price == item.price)
     }?.key
     if (old != null) db.remove(old)
     var key = name
@@ -173,10 +183,11 @@ fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Scan {
             abs(b.centerY() - y) < 15 && b.left >= col && b.left < col + 420
         }.sortedBy { it.boundingBox!!.left }.joinToString(" ") { it.text }
         val feat = features(img, col + 8, y - 245, 406, 217) ?: continue
-        all.add(Card(name, feat, col, y + 52, digits(img, col + 220, y + 26)))
+        all.add(Card(name, feat, col + 230, y + 52, digits(img, col + 220, y + 26)))
     }
 
     var added = 0
+    val done = mutableSetOf<Card>()
     val cards = all.filter { it.price != null }
     if (cards.isNotEmpty()) {
         val strip = Bitmap.createBitmap(500, 130 * cards.size, Bitmap.Config.ARGB_8888)
@@ -188,16 +199,16 @@ fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Scan {
         for (line in read(strip).textBlocks.flatMap { it.lines }) {
             val i = (line.boundingBox ?: continue).centerY() / 130
             val text = line.text.replace(" ", "").replace(',', '.').replace('O', '0')
-            if (i in cards.indices && text.matches(Regex("\\d+\\.\\d\\d")))
+            if (i in cards.indices && text.matches(Regex("\\d+\\.\\d\\d"))) {
                 if (put(db, cards[i].name, Item(text.toDouble(), cards[i].feat))) added++
+                done.add(cards[i])
+            }
         }
     }
 
+    // галочка только если цена прочитана сейчас или название уже есть в памяти
     val marks = all.map { c ->
-        val known = db.entries.any { (key, value) ->
-            score(c.feat, value.feat) < 10 || (!isCut(c.name) && norm(key) == norm(c.name))
-        }
-        Mark(c.col, c.y, known)
+        Mark(c.col, c.y, c in done || (!isCut(c.name) && db.keys.any { norm(it) == norm(c.name) }))
     }
     return Scan(found, added, marks)
 }
@@ -221,7 +232,7 @@ fun load(file: File): MutableMap<String, Item> {
             val ratio = s.readFloat()
             val pix = IntArray(2304) { s.readInt() }
             val mask = BooleanArray(2304) { s.readBoolean() }
-            put(db, name, Item(price, Feat(pix, mask, ratio)))
+            db[name] = Item(price, Feat(pix, mask, ratio))
         }
     }
     return db
