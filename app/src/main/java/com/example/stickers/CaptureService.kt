@@ -18,8 +18,8 @@ import kotlin.concurrent.thread
 
 class Labels(context: Context) : View(context) {
     var rows = listOf<Pair<Int, String>>()
+    var marks = listOf<Mark>()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.RIGHT
         typeface = Typeface.DEFAULT_BOLD
     }
     var screenW = 1
@@ -29,6 +29,7 @@ class Labels(context: Context) : View(context) {
         val at = IntArray(2)
         getLocationOnScreen(at)
         val k = screenH.toFloat() / H
+        paint.textAlign = Paint.Align.RIGHT
         paint.textSize = 30 * k
         for ((y, text) in rows) {
             val x = 1420f * screenW / W - at[0]
@@ -38,8 +39,17 @@ class Labels(context: Context) : View(context) {
             paint.color = Color.rgb(255, 211, 107)
             c.drawText(text, x, cy + 10 * k, paint)
         }
+        paint.textAlign = Paint.Align.CENTER
+        paint.textSize = 50 * k
+        for (m in marks) {
+            paint.color = if (m.known) Color.rgb(70, 230, 90) else Color.rgb(255, 60, 60)
+            c.drawText(if (m.known) "✓" else "✗",
+                m.x.toFloat() * screenW / W - at[0], (m.y + 18) * k - at[1], paint)
+        }
     }
 }
+
+private class Seen(val sig: IntArray, val sticker: Boolean, val price: Double?)
 
 class CaptureService : Service() {
     @Volatile private var mode = "idle"
@@ -50,6 +60,7 @@ class CaptureService : Service() {
     private lateinit var panel: LinearLayout
     private lateinit var status: TextView
     private val main = Handler(Looper.getMainLooper())
+    private val cache = ArrayList<Seen>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -111,55 +122,124 @@ class CaptureService : Service() {
         wm.addView(panel, corner)
     }
 
-    private fun show(rows: List<Pair<Int, String>>) = main.post { labels.rows = rows; labels.invalidate() }
+    private fun show(rows: List<Pair<Int, String>>, marks: List<Mark> = emptyList()) = main.post {
+        labels.rows = rows
+        labels.marks = marks
+        labels.invalidate()
+    }
+
     private fun say(text: String) = main.post { status.text = text }
+
+    private fun differ(a: IntArray, b: IntArray) =
+        a.indices.sumOf { abs(a[it] - b[it]) } >= 2 * a.size
 
     private fun work(images: ImageReader, sw: Int, sh: Int) {
         val file = File(filesDir, "stickers.db")
         val db = load(file)
         var frame: Bitmap? = null
         var prev: IntArray? = null
+        var scanned: IntArray? = null
+        var marks = listOf<Mark>()
+        var shown = listOf<Pair<Int, String>>()
         var last = "idle"
-        var same = 0
+        var still = 0
+        var stuck = 0
         var found = 0
         while (running) {
-            Thread.sleep(if (mode == "auto") 800 else 500)
+            Thread.sleep(when (mode) { "view" -> 30L; "auto" -> 600L; else -> 300L })
+            var fresh = false
             images.acquireLatestImage()?.use { image ->
                 val plane = image.planes[0]
                 val raw = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, sh, Bitmap.Config.ARGB_8888)
                 raw.copyPixelsFromBuffer(plane.buffer)
                 frame = Bitmap.createScaledBitmap(Bitmap.createBitmap(raw, 0, 0, sw, sh), W, H, true)
+                fresh = true
             }
             val img = frame ?: continue
             val now = mode
-            if (now != last) { prev = null; same = 0; last = now; show(emptyList()) }
+            if (now != last) {
+                prev = null; scanned = null; still = 0; stuck = 0; last = now
+                shown = emptyList(); cache.clear(); show(shown)
+                fresh = true
+            }
             try {
-                if (now == "view") show(prices(img, db))
+                if (now == "view" && fresh) {
+                    val rows = prices(img, db)
+                    if (rows != shown) { shown = rows; show(rows) }
+                }
                 if (now != "scan" && now != "auto") continue
                 val small = IntArray(100 * 80) {
                     Color.green(img.getPixel(580 + it % 100 * 17, 140 + it / 100 * 17))
                 }
                 val old = prev
                 prev = small
-                if (old != null && small.indices.sumOf { abs(small[it] - old[it]) } < 2 * small.size) {
-                    same++
-                } else {
-                    same = 0
-                    found = scanPage(img, db)
-                    save(file, db)
-                    say("Запомнено: ${db.size}")
+                if (old == null || differ(old, small)) {
+                    still = 0
+                    show(emptyList())
+                    continue
                 }
+                still++
+                if (still != 1) continue
+
+                // экран остановился
+                val done = scanned
+                if (done == null || differ(done, small)) {
+                    val result = scanPage(img, db)
+                    found = result.found
+                    marks = result.marks
+                    scanned = small
+                    stuck = 0
+                    save(file, db)
+                    say("Новых: ${result.added}, всего: ${db.size}")
+                } else {
+                    stuck++
+                }
+                show(emptyList(), marks)
+
                 if (now != "auto") continue
+                Thread.sleep(500)
                 val scroller = ScrollService.instance
                 if (scroller == null) say("Включите спец. возможности")
-                else if (found == 0) { say("Откройте рынок наклеек"); prev = null }
-                else if (same >= 3) { mode = "idle"; say("Готово: ${db.size}") }
-                else scroller.swipe(1450f * sw / W, 1300f * sh / H, 750f * sh / H)
-                Thread.sleep(800)
+                else if (found == 0) { say("Откройте рынок наклеек"); scanned = null }
+                else if (stuck >= 3) { mode = "idle"; say("Готово: ${db.size}") }
+                else {
+                    show(emptyList())
+                    scroller.swipe(1450f * sw / W, 1300f * sh / H, 750f * sh / H)
+                }
+                Thread.sleep(1200)
+                prev = null
             } catch (e: Exception) {
                 say("Ошибка: ${e.message}")
             }
         }
+    }
+
+    private fun signature(img: Bitmap, x: Int, cy: Int): IntArray {
+        val crop = Bitmap.createBitmap(img, x - 34, cy - 34, 68, 68)
+        val out = IntArray(144)
+        Bitmap.createScaledBitmap(crop, 12, 12, true).getPixels(out, 0, 12, 0, 0, 12, 12)
+        return out
+    }
+
+    /** Берёт слот из памяти, если такую картинку уже распознавали */
+    private fun slot(img: Bitmap, x: Int, cy: Int, db: Map<String, Item>): Seen {
+        val sig = signature(img, x, cy)
+        val old = cache.firstOrNull { seen ->
+            var sum = 0
+            for (i in sig.indices) {
+                val a = sig[i]
+                val b = seen.sig[i]
+                sum += abs(Color.red(a) - Color.red(b)) + abs(Color.green(a) - Color.green(b)) +
+                    abs(Color.blue(a) - Color.blue(b))
+            }
+            sum < 6 * 3 * sig.size
+        }
+        if (old != null) return old
+        val feat = features(img, x - 34, cy - 34, 68, 68)
+        val result = Seen(sig, feat != null, feat?.let { match(it, db) })
+        if (cache.size >= 300) cache.removeAt(0)
+        cache.add(result)
+        return result
     }
 
     /** Ищет строки по кнопкам КУПИТЬ и считает 4 слота по отдельности */
@@ -172,11 +252,12 @@ class CaptureService : Service() {
                 run++
                 continue
             }
-            if (run > 70) {
+            if (run > 66) {
                 val cy = y - run / 2
                 val found = listOf(1490, 1558, 1627, 1695)
-                    .mapNotNull { x -> features(img, x - 34, cy - 34, 68, 68) }
-                    .map { match(it, db) }
+                    .map { x -> slot(img, x, cy, db) }
+                    .filter { it.sticker }
+                    .map { it.price }
                 if (found.isNotEmpty()) {
                     val known = found.filterNotNull()
                     var total = "%.2f".format(known.sum())
