@@ -14,7 +14,6 @@ import android.os.*
 import android.view.*
 import android.widget.*
 import java.io.File
-import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.concurrent.thread
 
@@ -108,8 +107,12 @@ class CaptureService : Service() {
         wm.addView(labels, full)
 
         panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        status = TextView(this).apply { setTextColor(Color.WHITE); setBackgroundColor(Color.BLACK) }
-        panel.addView(status)
+        status = TextView(this).apply {
+            setTextColor(Color.WHITE); setBackgroundColor(Color.BLACK); textSize = 12f
+        }
+        // фиксированная ширина, чтобы длинный текст не закрывал игру
+        panel.addView(status, LinearLayout.LayoutParams(
+            (170 * resources.displayMetrics.density).toInt(), -2))
         for ((title, value) in listOf("Скан" to "scan", "Авто" to "auto",
                 "Цены" to "view", "Стоп" to "idle", "Закрыть" to "exit")) {
             panel.addView(Button(this).apply {
@@ -133,7 +136,7 @@ class CaptureService : Service() {
     private fun say(text: String) = main.post { status.text = text }
 
     /** Быстрая проба экрана там, где нет наших меток цен */
-    private fun sample(buf: ByteBuffer, row: Int, step: Int, sw: Int, sh: Int, view: Boolean): IntArray {
+    private fun sample(img: Bitmap, sw: Int, sh: Int, view: Boolean): IntArray {
         val x0 = if (view) 1440 else 580
         val y0 = if (view) 440 else 140
         val nx = ((if (view) 2300 else 2330) - x0) / 12
@@ -141,69 +144,106 @@ class CaptureService : Service() {
         return IntArray(nx * ny) {
             val x = (x0 + it % nx * 12) * sw / W
             val y = (y0 + it / nx * 8) * sh / H
-            buf.get(y * row + x * step + 1).toInt() and 255
+            Color.green(img.getPixel(x, y))
         }
     }
 
     private fun moved(a: IntArray, b: IntArray) =
         a.size != b.size || a.indices.count { abs(a[it] - b[it]) > 30 } > a.size * 15 / 1000
 
+    private fun seconds(from: Long) = "%.1f с".format((SystemClock.uptimeMillis() - from) / 1000.0)
+
+    private fun describe(e: Throwable) = "ОШИБКА ${e.javaClass.simpleName}: ${e.message}" +
+        (e.stackTrace.firstOrNull { it.className.startsWith("com.example") }
+            ?.let { "\n${it.fileName}:${it.lineNumber}" } ?: "")
+
     private fun work(images: ImageReader, sw: Int, sh: Int) {
         val file = File(filesDir, "stickers2.db")
-        val db = load(file)
+        val db = try {
+            load(file).also { say("База: ${it.size}") }
+        } catch (e: Throwable) {
+            say("База не читается\n${describe(e)}")
+            mutableMapOf<String, Item>()
+        }
         var raw: Bitmap? = null
         var ref: IntArray? = null
         var scanned: IntArray? = null
         var marks = listOf<Mark>()
         var last = "idle"
         var changed = 0L
+        var reported = 0L
+        var moves = 0
         var done = false
         var visible = false
         var stuck = 0
         var found = 0
+
+        /** Берёт свежий кадр и замечает, что экран сдвинулся */
+        fun poll() {
+            images.acquireLatestImage()?.use { image ->
+                val plane = image.planes[0]
+                val bitmap = raw ?: Bitmap.createBitmap(plane.rowStride / plane.pixelStride, sh,
+                    Bitmap.Config.ARGB_8888).also { raw = it }
+                bitmap.copyPixelsFromBuffer(plane.buffer)
+                val current = sample(bitmap, sw, sh, mode == "view")
+                val old = ref
+                if (old == null || moved(old, current)) {
+                    ref = current
+                    changed = SystemClock.uptimeMillis()
+                    done = false
+                    moves++
+                    if (visible) { show(emptyList()); visible = false }
+                }
+            }
+        }
+
         while (running) {
             val now = mode
             Thread.sleep(if (now == "idle") 200L else 15L)
-            if (now != last) {
-                ref = null; scanned = null; done = false; stuck = 0; last = now
-                cache.clear(); show(emptyList()); visible = false
-            }
             try {
-                images.acquireLatestImage()?.use { image ->
-                    val plane = image.planes[0]
-                    val buf = plane.buffer
-                    val current = sample(buf, plane.rowStride, plane.pixelStride, sw, sh, now == "view")
-                    val old = ref
-                    if (old == null || moved(old, current)) {
-                        ref = current
-                        changed = SystemClock.uptimeMillis()
-                        done = false
-                        if (visible) { show(emptyList()); visible = false }
-                    }
-                    val bitmap = raw ?: Bitmap.createBitmap(plane.rowStride / plane.pixelStride, sh,
-                        Bitmap.Config.ARGB_8888).also { raw = it }
-                    bitmap.copyPixelsFromBuffer(buf)
+                if (now != last) {
+                    // берём последний кадр сразу: на неподвижном экране новых кадров не будет
+                    ref = raw?.let { sample(it, sw, sh, now == "view") }
+                    changed = SystemClock.uptimeMillis()
+                    scanned = null; done = false; stuck = 0; last = now; moves = 0
+                    cache.clear(); show(emptyList()); visible = false
                 }
-                if (now == "idle" || done || SystemClock.uptimeMillis() - changed < 200) continue
-                val source = raw ?: continue
-                val current = ref ?: continue
+                poll()
+                if (now == "idle" || done) continue
+                val time = SystemClock.uptimeMillis()
+                val source = raw
+                val current = ref
+                if (source == null || current == null) {
+                    if (time - reported > 1000) { say("Нет кадров с экрана"); reported = time }
+                    continue
+                }
+                if (time - changed < 200) {
+                    if (time - reported > 1000) {
+                        say("Жду остановки экрана\nсдвигов: $moves\nБаза: ${db.size}")
+                        reported = time
+                    }
+                    continue
+                }
                 // экран остановился
                 done = true
                 val img = Bitmap.createScaledBitmap(Bitmap.createBitmap(source, 0, 0, sw, sh), W, H, true)
                 if (now == "view") {
-                    show(prices(img, db))
+                    val start = moves
                     visible = true
+                    prices(img, db) { poll(); running && mode == now && moves == start }
                     continue
                 }
                 val before = scanned
                 val isNew = before == null || moved(before, current)
                 if (isNew) {
+                    say("Читаю рынок...\nБаза: ${db.size}")
                     val result = scanPage(img, db)
                     found = result.found
                     marks = result.marks
                     scanned = current
                     save(file, db)
-                    say("Новых: ${result.added}, всего: ${db.size}")
+                    say("Видно: ${result.found}\nНовых: ${result.added}\nБаза: ${db.size}\n" +
+                        "Время: ${seconds(time)}")
                 }
                 show(emptyList(), marks)
                 visible = true
@@ -222,8 +262,8 @@ class CaptureService : Service() {
                     done = false
                     changed = SystemClock.uptimeMillis()
                 }
-            } catch (e: Exception) {
-                say("Ошибка: ${e.message}")
+            } catch (e: Throwable) {
+                say("${describe(e)}\nБаза: ${db.size}")
             }
         }
     }
@@ -259,8 +299,9 @@ class CaptureService : Service() {
     private fun money(v: Double) = "%.2f".format(v)
 
     /** Ищет строки по кнопкам КУПИТЬ и считает 4 слота по отдельности */
-    private fun prices(img: Bitmap, db: Map<String, Item>): List<Pair<Int, String>> {
-        val result = mutableListOf<Pair<Int, String>>()
+    private fun prices(img: Bitmap, db: Map<String, Item>, alive: () -> Boolean) {
+        val time = SystemClock.uptimeMillis()
+        val centers = mutableListOf<Int>()
         var run = 0
         for (y in 430..1380) {
             val c = img.getPixel(2050, y)
@@ -268,28 +309,40 @@ class CaptureService : Service() {
                 run++
                 continue
             }
-            if (run > 66) {
-                val cy = y - run / 2
-                val found = listOf(1490, 1558, 1627, 1695)
-                    .map { x -> slot(img, x, cy, db) }
-                    .filter { it.sticker }
-                    .map { it.price }
-                if (found.isNotEmpty()) {
-                    val known = found.filterNotNull()
-                    var total = money(known.sumOf { it.min })
-                    if (known.isEmpty()) total = "?"
-                    else if (known.size < found.size || known.any { it.max > it.min }) total = "от $total"
-                    val parts = found.joinToString(" + ") {
-                        if (it == null) "?"
-                        else if (it.max > it.min) "${money(it.min)}…${money(it.max)}"
-                        else money(it.min)
-                    }
-                    result.add(cy to "$total G ($parts)")
-                }
-            }
+            if (run > 66) centers.add(y - run / 2)
             run = 0
         }
-        return result
+
+        val result = mutableListOf<Pair<Int, String>>()
+        var stickers = 0
+        var recognized = 0
+        fun report(title: String) {
+            say("$title\nБаза: ${db.size}\nСтрок: ${centers.size}\n" +
+                "Значков: $stickers\nУзнано: $recognized\nВремя: ${seconds(time)}")
+        }
+
+        for ((row, cy) in centers.withIndex()) {
+            val found = mutableListOf<Guess?>()
+            for (x in listOf(1490, 1558, 1627, 1695)) {
+                report("Считаю строку ${row + 1}")
+                if (!alive()) return report("Прервано: экран изменился")
+                val seen = slot(img, x, cy, db)
+                if (!seen.sticker) continue
+                stickers++
+                if (seen.price != null) recognized++
+                found.add(seen.price)
+            }
+            if (found.isEmpty()) continue
+            val known = found.filterNotNull()
+            var total = money(known.sumOf { it.min })
+            if (known.isEmpty()) total = "?"
+            else if (known.size < found.size) total = "от $total"
+            result.add(cy to "$total G")
+            // показываем сразу, не дожидаясь остальных строк
+            if (!alive()) return report("Прервано: экран изменился")
+            show(result.toList())
+        }
+        report("Готово")
     }
 
     override fun onDestroy() {

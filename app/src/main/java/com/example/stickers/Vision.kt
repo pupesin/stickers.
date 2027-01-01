@@ -6,6 +6,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.*
+import java.util.stream.Collectors
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -144,7 +145,8 @@ private fun cost(f: Feat, v: Variant, ox: Int, oy: Int, step: Int): Double {
 private class Rough(val cost: Double, val item: Item, val dx: Int, val dy: Int)
 
 fun match(f: Feat, db: Map<String, Item>): Guess? {
-    val rough = db.values.map { item ->
+    // считаем на всех ядрах процессора
+    val rough = db.values.toList().parallelStream().map { item ->
         var best = Rough(1e9, item, 0, 0)
         for (s in intArrayOf(1, 3)) {
             val v = variant(item.feat, s)
@@ -154,9 +156,9 @@ fun match(f: Feat, db: Map<String, Item>): Guess? {
             }
         }
         best
-    }.sortedBy { it.cost }.take(30)
+    }.collect(Collectors.toList()).sortedBy { it.cost }.take(30)
 
-    val fine = rough.map { r ->
+    val fine = rough.parallelStream().map { r ->
         var best = 1e9
         for (s in SCALES.indices) {
             val v = variant(r.item.feat, s)
@@ -165,7 +167,7 @@ fun match(f: Feat, db: Map<String, Item>): Guess? {
             }
         }
         best to r.item.price
-    }.sortedBy { it.first }
+    }.collect(Collectors.toList()).sortedBy { it.first }
 
     val top = fine.firstOrNull() ?: return null
     if (top.first > 45) return null

@@ -4,14 +4,16 @@ plugins {
 }
 android {
     namespace = "com.example.stickers"
-    compileSdk = 34
+    compileSdk = 35
     defaultConfig {
         applicationId = "com.example.stickers"
         minSdk = 30
-        targetSdk = 35
+        targetSdk = 34
         versionCode = 1
         versionName = "1.0"
     }
+    // без режима отладки код считает картинки в несколько раз быстрее
+    buildTypes { getByName("debug") { isDebuggable = false } }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
