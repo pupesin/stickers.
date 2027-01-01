@@ -4,7 +4,7 @@ plugins {
 }
 android {
     namespace = "com.example.stickers"
-    compileSdk = 35
+    compileSdk = 34
     defaultConfig {
         applicationId = "com.example.stickers"
         minSdk = 30
