@@ -13,15 +13,16 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
+import android.util.TypedValue
 import android.provider.MediaStore
 import android.view.*
 import android.widget.*
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 import kotlin.concurrent.thread
 
 class Labels(context: Context) : View(context) {
-    var rows = listOf<Pair<Int, String>>()
     var marks = listOf<Mark>()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.DEFAULT_BOLD
@@ -33,17 +34,6 @@ class Labels(context: Context) : View(context) {
         val at = IntArray(2)
         getLocationOnScreen(at)
         val k = screenH.toFloat() / H
-        paint.textAlign = Paint.Align.RIGHT
-        paint.textSize = 32 * k
-        for ((y, text) in rows) {
-            val x = 1420f * screenW / W - at[0]
-            val cy = y * k - at[1]
-            val box = RectF(x - paint.measureText(text) - 18 * k, cy - 28 * k, x + 18 * k, cy + 28 * k)
-            paint.color = Color.rgb(22, 20, 36)
-            c.drawRoundRect(box, 14 * k, 14 * k, paint)
-            paint.color = if (text == "?") Color.LTGRAY else Color.rgb(255, 211, 107)
-            c.drawText(text, x, cy + 11 * k, paint)
-        }
         paint.textAlign = Paint.Align.CENTER
         paint.textSize = 50 * k
         for (m in marks) {
@@ -54,7 +44,9 @@ class Labels(context: Context) : View(context) {
     }
 }
 
-private class Seen(val sig: IntArray, val sticker: Boolean, val price: Guess?)
+private class Seen(val sig: IntArray, val feat: Feat?, val price: Guess?)
+
+private class Row(val cy: Int, val text: String, val slots: List<Seen>)
 
 class CaptureService : Service() {
     @Volatile private var mode = "idle"
@@ -66,6 +58,13 @@ class CaptureService : Service() {
     private lateinit var status: TextView
     private val main = Handler(Looper.getMainLooper())
     private val cache = ArrayList<Seen>()
+    private val chips = ArrayList<TextView>()
+    private val lessons = CopyOnWriteArrayList<Lesson>()
+    @Volatile private var db: MutableMap<String, Item> = LinkedHashMap()
+    private var picker: Picker? = null
+    @Volatile private var picking = false
+    private var screenW = 1
+    private var screenH = 1
     private val buttons = HashMap<String, TextView>()
     @Volatile private var exportWanted = false
     private val IDLE = Color.rgb(58, 55, 88)
@@ -85,6 +84,8 @@ class CaptureService : Service() {
         val screen = wm.maximumWindowMetrics.bounds
         val sw = screen.width()
         val sh = screen.height()
+        screenW = sw
+        screenH = sh
 
         projection = getSystemService(MediaProjectionManager::class.java)
             .getMediaProjection(intent.getIntExtra("code", 0), intent.getParcelableExtra<Intent>("data")!!)
@@ -198,14 +199,72 @@ class CaptureService : Service() {
         }
         val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: throw java.io.IOException("нет доступа к Загрузкам")
-        export(contentResolver.openOutputStream(uri)!!, db)
+        export(contentResolver.openOutputStream(uri)!!, db, lessons)
         say("База (${db.size}) сохранена\nв папку Загрузки")
     }
 
-    private fun show(rows: List<Pair<Int, String>>, marks: List<Mark> = emptyList()) = main.post {
-        labels.rows = rows
+    private fun show(rows: List<Row>, marks: List<Mark> = emptyList()) = main.post {
         labels.marks = marks
         labels.invalidate()
+        while (chips.size > rows.size) wm.removeView(chips.removeAt(chips.size - 1))
+        rows.forEachIndexed { i, row -> chip(i, row) }
+    }
+
+    /** Цена строки: отдельное маленькое окно, нажатие открывает выбор наклейки */
+    private fun chip(i: Int, row: Row) {
+        val k = screenH.toFloat() / H
+        val height = (60 * k).toInt()
+        val p = params(-2, height, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+        p.gravity = Gravity.TOP or Gravity.RIGHT
+        p.x = screenW - 1430 * screenW / W
+        p.y = (row.cy * k).toInt() - height / 2
+        p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        val old = chips.getOrNull(i)
+        val view = old ?: TextView(this).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = round(Color.rgb(22, 20, 36), 8)
+        }
+        view.setTextSize(TypedValue.COMPLEX_UNIT_PX, 32 * k)
+        view.setPadding((18 * k).toInt(), 0, (18 * k).toInt(), 0)
+        view.setTextColor(if (row.text == "?") Color.LTGRAY else Color.rgb(255, 211, 107))
+        view.text = row.text
+        view.setOnClickListener { openPicker(row) }
+        if (old == null) { chips.add(view); wm.addView(view, p) } else wm.updateViewLayout(view, p)
+    }
+
+    private fun openPicker(row: Row) {
+        if (picker != null) return
+        picking = true
+        show(emptyList())
+        val icons = row.slots.mapNotNull { it.feat }
+        val view = Picker(this, db, icons, row.slots.map { it.price?.name }.toMutableList(),
+            ::learn, { recall(it, lessons) }, ::closePicker)
+        // это окно берёт фокус, чтобы работала клавиатура
+        val p = WindowManager.LayoutParams(-1, -1,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT)
+        picker = view
+        wm.addView(view, p)
+    }
+
+    private fun closePicker() {
+        picker?.let { wm.removeView(it) }
+        picker = null
+        picking = false
+    }
+
+    /** name = null: забыть, что говорили про этот значок */
+    private fun learn(feat: Feat, name: String?) {
+        val lesson = Lesson(name ?: "", feat.pix)
+        lessons.removeAll { sameIcon(it, lesson) }
+        if (name != null) lessons.add(lesson)
+        try {
+            saveLessons(File(filesDir, "lessons.db"), lessons)
+        } catch (e: Exception) {
+            say("ОШИБКА: ${e.message}")
+        }
     }
 
     private fun say(text: String) = main.post { status.text = text }
@@ -234,11 +293,12 @@ class CaptureService : Service() {
 
     private fun work(images: ImageReader, sw: Int, sh: Int) {
         val file = File(filesDir, "stickers2.db")
-        val db = try {
-            load(file).also { say("База: ${it.size}") }
+        try {
+            db = load(file)
+            lessons.addAll(loadLessons(File(filesDir, "lessons.db")))
+            say("База: ${db.size}")
         } catch (e: Throwable) {
             say("База не читается\n${describe(e)}")
-            mutableMapOf<String, Item>()
         }
         var raw: Bitmap? = null
         var ref: IntArray? = null
@@ -255,6 +315,7 @@ class CaptureService : Service() {
 
         /** Берёт свежий кадр и замечает, что экран сдвинулся */
         fun poll() {
+            if (picking) return
             images.acquireLatestImage()?.use { image ->
                 val plane = image.planes[0]
                 val bitmap = raw ?: Bitmap.createBitmap(plane.rowStride / plane.pixelStride, sh,
@@ -272,7 +333,16 @@ class CaptureService : Service() {
             }
         }
 
+        var paused = false
         while (running) {
+            if (picking) {
+                // пока открыт выбор, кадры выбрасываем
+                images.acquireLatestImage()?.close()
+                paused = true
+                Thread.sleep(50)
+                continue
+            }
+            if (paused) { paused = false; last = "" }
             val now = mode
             Thread.sleep(if (now == "idle") 200L else 15L)
             try {
@@ -306,7 +376,7 @@ class CaptureService : Service() {
                 if (now == "view") {
                     val start = moves
                     visible = true
-                    prices(img, db) { poll(); running && mode == now && moves == start }
+                    prices(img, db) { poll(); running && !picking && mode == now && moves == start }
                     continue
                 }
                 val before = scanned
@@ -367,7 +437,7 @@ class CaptureService : Service() {
         }
         if (old != null) return old
         val feat = features(img, x - 34, cy - 34, 68, 68)
-        val result = Seen(sig, feat != null, feat?.let { match(it, db) })
+        val result = Seen(sig, feat, feat?.let { match(it, db, lessons) })
         if (cache.size >= 300) cache.removeAt(0)
         cache.add(result)
         return result
@@ -390,7 +460,7 @@ class CaptureService : Service() {
             run = 0
         }
 
-        val result = mutableListOf<Pair<Int, String>>()
+        val result = mutableListOf<Row>()
         var stickers = 0
         var recognized = 0
         fun report(title: String) {
@@ -398,32 +468,39 @@ class CaptureService : Service() {
         }
 
         for ((row, cy) in centers.withIndex()) {
-            val found = mutableListOf<Guess?>()
+            val found = mutableListOf<Seen>()
             for (x in listOf(1490, 1558, 1627, 1695)) {
                 report("Считаю строку ${row + 1}")
                 if (!alive()) return report("Прервано: экран изменился")
                 val seen = slot(img, x, cy, db)
-                if (!seen.sticker) continue
+                if (seen.feat == null) continue
                 stickers++
                 if (seen.price != null) recognized++
-                found.add(seen.price)
+                found.add(seen)
             }
             if (found.isEmpty()) continue
-            val known = found.filterNotNull()
-            var total = money(known.sumOf { it.min })
+            val known = found.mapNotNull { it.price }
+            var total = money(known.sumOf { it.price })
             if (known.isEmpty()) total = "?"
             else total = if (known.size < found.size) "$total G + ?" else "$total G"
-            result.add(cy to total)
+            result.add(Row(cy, total, found))
             // показываем сразу, не дожидаясь остальных строк
             if (!alive()) return report("Прервано: экран изменился")
             show(result.toList())
         }
         report("Готово")
+        if (result.isNotEmpty()) say("Готово · ${seconds(time)}\nУзнано $recognized из $stickers\nНажмите на цену,\nчтобы исправить")
     }
 
     override fun onDestroy() {
         running = false
-        if (::labels.isInitialized) { wm.removeView(labels); wm.removeView(panel) }
+        if (::labels.isInitialized) {
+            chips.forEach { wm.removeView(it) }
+            chips.clear()
+            closePicker()
+            wm.removeView(labels)
+            wm.removeView(panel)
+        }
         projection?.stop()
         super.onDestroy()
     }

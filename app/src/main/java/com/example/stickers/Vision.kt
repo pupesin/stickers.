@@ -29,7 +29,7 @@ internal class Variant(val w: Int, val h: Int, val pix: IntArray, val near: Bool
 class Item(val price: Double, val feat: Feat)
 class Mark(val x: Int, val y: Int, val known: Boolean)
 class Scan(val found: Int, val added: Int, val marks: List<Mark>)
-class Guess(val min: Double, val max: Double)
+class Guess(val price: Double, val name: String)
 
 private fun diff(a: Int, b: Int) = abs(Color.red(a) - Color.red(b)) +
     abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))
@@ -146,17 +146,18 @@ private fun cost(f: Feat, v: Variant, ox: Int, oy: Int, step: Int): Double {
     return if (n < 50) 1e9 else sum / (3.0 * n) + 60.0 * bad / n
 }
 
-private class Rough(val cost: Double, val item: Item, val dx: Int, val dy: Int)
+private class Rough(val cost: Double, val name: String, val item: Item, val dx: Int, val dy: Int)
 
-fun match(f: Feat, db: Map<String, Item>): Guess? {
+/** Названия из базы, от самого похожего на значок */
+fun rank(f: Feat, db: Map<String, Item>): List<Pair<String, Double>> {
     // считаем на всех ядрах процессора
-    val rough = db.values.toList().parallelStream().map { item ->
-        var best = Rough(1e9, item, 0, 0)
+    val rough = db.entries.map { it.key to it.value }.parallelStream().map { (name, item) ->
+        var best = Rough(1e9, name, item, 0, 0)
         for (s in intArrayOf(1, 3)) {
             val v = variant(item.feat, s)
             for (dy in -8..8 step 4) for (dx in -8..8 step 4) {
                 val c = cost(f, v, (f.w - v.w) / 2 + dx, (f.h - v.h) / 2 + dy, 2)
-                if (c < best.cost) best = Rough(c, item, dx, dy)
+                if (c < best.cost) best = Rough(c, name, item, dx, dy)
             }
         }
         best
@@ -170,13 +171,20 @@ fun match(f: Feat, db: Map<String, Item>): Guess? {
                 best = minOf(best, cost(f, v, (f.w - v.w) / 2 + dx, (f.h - v.h) / 2 + dy, 1))
             }
         }
-        best to r.item.price
-    }.collect(Collectors.toList()).sortedBy { it.first }
+        r.name to best
+    }.collect(Collectors.toList()).sortedBy { it.second }
+    return fine
+}
 
+fun match(f: Feat, db: Map<String, Item>, lessons: List<Lesson>): Guess? {
+    // сначала то, что пользователь подписал сам
+    recall(f, lessons)?.let { name -> db[name]?.let { return Guess(it.price, name) } }
+    val fine = rank(f, db)
     val top = fine.firstOrNull() ?: return null
-    if (top.first > 45) return null
-    val unsure = fine.any { it.first <= top.first + 3 && abs(it.second - top.second) > top.second * 0.05 }
-    return if (unsure) null else Guess(top.second, top.second)
+    if (top.second > 45) return null
+    val price = db.getValue(top.first).price
+    val unsure = fine.any { it.second <= top.second + 3 && abs(db.getValue(it.first).price - price) > price * 0.05 }
+    return if (unsure) null else Guess(price, top.first)
 }
 
 private fun norm(name: String) = name
@@ -339,18 +347,24 @@ fun load(file: File): MutableMap<String, Item> =
     if (!file.exists()) LinkedHashMap()
     else DataInputStream(file.inputStream().buffered(1 shl 16)).use { read(it, 1) }
 
-fun export(out: OutputStream, db: Map<String, Item>) {
+fun export(out: OutputStream, db: Map<String, Item>, lessons: List<Lesson>) {
     ZipOutputStream(out.buffered()).use { zip ->
-        zip.putNextEntry(ZipEntry("stickers.db"))
         val data = DataOutputStream(zip)
+        zip.putNextEntry(ZipEntry("stickers.db"))
         write(data, db, true)
+        data.flush()
+        zip.closeEntry()
+        zip.putNextEntry(ZipEntry("lessons.db"))
+        writeLessons(data, lessons)
         data.flush()
         zip.closeEntry()
     }
 }
 
-fun restore(input: InputStream): MutableMap<String, Item> =
+fun restore(input: InputStream): Pair<MutableMap<String, Item>, List<Lesson>> =
     ZipInputStream(input.buffered()).use { zip ->
         zip.nextEntry ?: throw IOException("это не файл базы")
-        read(DataInputStream(zip), 2)
+        val db = read(DataInputStream(zip), 2)
+        val lessons = if (zip.nextEntry == null) emptyList() else readLessons(DataInputStream(zip))
+        db to lessons
     }

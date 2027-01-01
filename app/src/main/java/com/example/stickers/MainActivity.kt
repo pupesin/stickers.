@@ -76,8 +76,9 @@ class MainActivity : Activity() {
             toast("Загружаю базу...")
             thread {
                 val message = try {
-                    val db = restore(contentResolver.openInputStream(uri)!!)
+                    val (db, lessons) = restore(contentResolver.openInputStream(uri)!!)
                     save(File(filesDir, "stickers2.db"), db)
+                    if (lessons.isNotEmpty()) saveLessons(File(filesDir, "lessons.db"), lessons)
                     "Загружено наклеек: ${db.size}"
                 } catch (e: Throwable) {
                     "Не получилось: ${e.message}"
