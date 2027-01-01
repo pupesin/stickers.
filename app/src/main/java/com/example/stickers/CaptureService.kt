@@ -50,6 +50,7 @@ class Labels(context: Context) : View(context) {
 }
 
 private class Seen(val sig: IntArray, val sticker: Boolean, val price: Double?)
+private class Known(val sig: IntArray, val known: Boolean)
 
 class CaptureService : Service() {
     @Volatile private var mode = "idle"
@@ -61,6 +62,7 @@ class CaptureService : Service() {
     private lateinit var status: TextView
     private val main = Handler(Looper.getMainLooper())
     private val cache = ArrayList<Seen>()
+    private val cards = ArrayList<Known>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -136,17 +138,18 @@ class CaptureService : Service() {
     private fun work(images: ImageReader, sw: Int, sh: Int) {
         val file = File(filesDir, "stickers.db")
         val db = load(file)
+        save(file, db)
         var frame: Bitmap? = null
         var prev: IntArray? = null
         var scanned: IntArray? = null
-        var marks = listOf<Mark>()
         var shown = listOf<Pair<Int, String>>()
+        var shownMarks = listOf<Mark>()
         var last = "idle"
-        var still = 0
+        var changed = 0L
         var stuck = 0
         var found = 0
         while (running) {
-            Thread.sleep(when (mode) { "view" -> 30L; "auto" -> 600L; else -> 300L })
+            Thread.sleep(if (mode == "idle") 300L else 30L)
             var fresh = false
             images.acquireLatestImage()?.use { image ->
                 val plane = image.planes[0]
@@ -158,8 +161,8 @@ class CaptureService : Service() {
             val img = frame ?: continue
             val now = mode
             if (now != last) {
-                prev = null; scanned = null; still = 0; stuck = 0; last = now
-                shown = emptyList(); cache.clear(); show(shown)
+                prev = null; scanned = null; stuck = 0; last = now
+                shown = emptyList(); shownMarks = emptyList(); cache.clear(); show(shown)
                 fresh = true
             }
             try {
@@ -168,50 +171,111 @@ class CaptureService : Service() {
                     if (rows != shown) { shown = rows; show(rows) }
                 }
                 if (now != "scan" && now != "auto") continue
-                val small = IntArray(100 * 80) {
-                    Color.green(img.getPixel(580 + it % 100 * 17, 140 + it / 100 * 17))
+                if (fresh) {
+                    val marks = track(img)
+                    if (marks != shownMarks) { shownMarks = marks; show(emptyList(), marks) }
+                    val sample = IntArray(100 * 80) {
+                        Color.green(img.getPixel(580 + it % 100 * 17, 140 + it / 100 * 17))
+                    }
+                    val old = prev
+                    if (old == null || differ(old, sample)) changed = SystemClock.uptimeMillis()
+                    prev = sample
                 }
-                val old = prev
-                prev = small
-                if (old == null || differ(old, small)) {
-                    still = 0
-                    show(emptyList())
-                    continue
-                }
-                still++
-                if (still != 1) continue
+                val small = prev ?: continue
+                if (SystemClock.uptimeMillis() - changed < 450) continue
 
                 // экран остановился
                 val done = scanned
-                if (done == null || differ(done, small)) {
+                val isNewScreen = done == null || differ(done, small)
+                if (isNewScreen) {
                     val result = scanPage(img, db)
                     found = result.found
-                    marks = result.marks
+                    remember(img, result.marks)
                     scanned = small
-                    stuck = 0
                     save(file, db)
                     say("Новых: ${result.added}, всего: ${db.size}")
-                } else {
-                    stuck++
+                    shownMarks = track(img)
+                    show(emptyList(), shownMarks)
                 }
-                show(emptyList(), marks)
 
                 if (now != "auto") continue
-                Thread.sleep(500)
+                stuck = if (isNewScreen) 0 else stuck + 1
                 val scroller = ScrollService.instance
                 if (scroller == null) say("Включите спец. возможности")
                 else if (found == 0) { say("Откройте рынок наклеек"); scanned = null }
                 else if (stuck >= 3) { mode = "idle"; say("Готово: ${db.size}") }
-                else {
-                    show(emptyList())
-                    scroller.swipe(1450f * sw / W, 1300f * sh / H, 750f * sh / H)
-                }
+                else scroller.swipe(1450f * sw / W, 1300f * sh / H, 750f * sh / H)
                 Thread.sleep(1200)
-                prev = null
+                changed = SystemClock.uptimeMillis()
             } catch (e: Exception) {
                 say("Ошибка: ${e.message}")
             }
         }
+    }
+
+    /** Находит по жёлтым ценам, где сейчас стоят ряды карточек */
+    private fun priceRows(img: Bitmap, col: Int): List<Int> {
+        val w = 110
+        val top = 140
+        val h = H - top
+        val p = IntArray(w * h)
+        img.getPixels(p, 0, w, col + 300, top, w, h)
+        val rows = mutableListOf<Int>()
+        var run = 0
+        for (y in 0 until h) {
+            var gold = 0
+            for (x in 0 until w step 3) {
+                val c = p[y * w + x]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                if (r > 160 && g > 120 && r - Color.blue(c) > 50 && r >= g && r - g < 80) gold++
+            }
+            if (gold >= 2) run++
+            else {
+                if (run in 17..40) rows.add(top + y - run / 2)
+                run = 0
+            }
+        }
+        return rows
+    }
+
+    /** Отпечаток картинки карточки: средние цвета клеток 15x15 */
+    private fun cardSignature(img: Bitmap, col: Int, y: Int): IntArray? {
+        if (y - 265 < 130) return null
+        val p = IntArray(240 * 150)
+        img.getPixels(p, 0, 240, col + 90, y - 265, 240, 150)
+        val out = IntArray(16 * 10 * 3)
+        for (py in 0 until 150 step 3) for (px in 0 until 240 step 3) {
+            val c = p[py * 240 + px]
+            val i = (py / 15 * 16 + px / 15) * 3
+            out[i] += Color.red(c)
+            out[i + 1] += Color.green(c)
+            out[i + 2] += Color.blue(c)
+        }
+        for (i in out.indices) out[i] /= 25
+        return out
+    }
+
+    private fun same(a: IntArray, b: IntArray) = a.indices.sumOf { abs(a[it] - b[it]) } < 10 * a.size
+
+    private fun remember(img: Bitmap, marks: List<Mark>) {
+        for (m in marks) {
+            val y = priceRows(img, m.x).firstOrNull { abs(it - m.y) < 30 } ?: continue
+            val sig = cardSignature(img, m.x, y) ?: continue
+            cards.removeAll { same(it.sig, sig) }
+            cards.add(Known(sig, m.known))
+        }
+    }
+
+    /** Ставит значки на те карточки, которые уже сканировались */
+    private fun track(img: Bitmap): List<Mark> {
+        val result = mutableListOf<Mark>()
+        for (col in COLS) for (y in priceRows(img, col)) {
+            val sig = cardSignature(img, col, y) ?: continue
+            val card = cards.firstOrNull { same(it.sig, sig) } ?: continue
+            result.add(Mark(col + 230, y, card.known))
+        }
+        return result
     }
 
     private fun signature(img: Bitmap, x: Int, cy: Int): IntArray {
