@@ -2,15 +2,18 @@
 package com.example.stickers
 
 import android.app.*
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.*
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
+import android.provider.MediaStore
 import android.view.*
 import android.widget.*
 import java.io.File
@@ -31,14 +34,15 @@ class Labels(context: Context) : View(context) {
         getLocationOnScreen(at)
         val k = screenH.toFloat() / H
         paint.textAlign = Paint.Align.RIGHT
-        paint.textSize = 30 * k
+        paint.textSize = 32 * k
         for ((y, text) in rows) {
             val x = 1420f * screenW / W - at[0]
             val cy = y * k - at[1]
-            paint.color = Color.BLACK
-            c.drawRect(x - paint.measureText(text) - 10, cy - 25 * k, x + 10, cy + 20 * k, paint)
-            paint.color = Color.rgb(255, 211, 107)
-            c.drawText(text, x, cy + 10 * k, paint)
+            val box = RectF(x - paint.measureText(text) - 18 * k, cy - 28 * k, x + 18 * k, cy + 28 * k)
+            paint.color = Color.rgb(22, 20, 36)
+            c.drawRoundRect(box, 14 * k, 14 * k, paint)
+            paint.color = if (text == "?") Color.LTGRAY else Color.rgb(255, 211, 107)
+            c.drawText(text, x, cy + 11 * k, paint)
         }
         paint.textAlign = Paint.Align.CENTER
         paint.textSize = 50 * k
@@ -62,6 +66,10 @@ class CaptureService : Service() {
     private lateinit var status: TextView
     private val main = Handler(Looper.getMainLooper())
     private val cache = ArrayList<Seen>()
+    private val buttons = HashMap<String, TextView>()
+    @Volatile private var exportWanted = false
+    private val IDLE = Color.rgb(58, 55, 88)
+    private val ACTIVE = Color.rgb(112, 92, 210)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -106,25 +114,92 @@ class CaptureService : Service() {
         full.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         wm.addView(labels, full)
 
-        panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        status = TextView(this).apply {
-            setTextColor(Color.WHITE); setBackgroundColor(Color.BLACK); textSize = 12f
+        panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = round(Color.rgb(24, 22, 40), 16)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        // фиксированная ширина, чтобы длинный текст не закрывал игру
-        panel.addView(status, LinearLayout.LayoutParams(
-            (170 * resources.displayMetrics.density).toInt(), -2))
-        for ((title, value) in listOf("Скан" to "scan", "Авто" to "auto",
-                "Цены" to "view", "Стоп" to "idle", "Закрыть" to "exit")) {
-            panel.addView(Button(this).apply {
-                text = title
-                setOnClickListener {
-                    if (value == "exit") stopSelf() else { mode = value; status.text = title }
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val title = TextView(this).apply {
+            text = "Цены наклеек  ▾"
+            setTextColor(Color.rgb(255, 211, 107))
+            typeface = Typeface.DEFAULT_BOLD
+            textSize = 13f
+            setPadding(dp(4), dp(2), dp(4), dp(4))
+            setOnClickListener {
+                val hide = body.visibility == View.VISIBLE
+                body.visibility = if (hide) View.GONE else View.VISIBLE
+                text = if (hide) "Цены  ▸" else "Цены наклеек  ▾"
+            }
+        }
+        panel.addView(title)
+        panel.addView(body)
+        status = TextView(this).apply {
+            setTextColor(Color.rgb(220, 220, 235)); textSize = 12f
+            setPadding(dp(4), 0, dp(4), dp(4))
+        }
+        body.addView(status, LinearLayout.LayoutParams(dp(184), -2))
+
+        val actions = listOf(listOf("Скан" to "scan", "Авто" to "auto"),
+            listOf("Цены" to "view", "Стоп" to "idle"),
+            listOf("Сохранить базу" to "export", "Закрыть" to "exit"))
+        for (pair in actions) {
+            val line = LinearLayout(this)
+            for ((name, value) in pair) {
+                val button = TextView(this).apply {
+                    text = name
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    textSize = if (value == "export") 11f else 14f
+                    background = round(IDLE, 10)
+                    setOnClickListener {
+                        when (value) {
+                            "exit" -> stopSelf()
+                            "export" -> { exportWanted = true; say("Сохраняю базу...") }
+                            else -> { say(name); select(value) }
+                        }
+                    }
                 }
-            })
+                buttons[value] = button
+                line.addView(button, LinearLayout.LayoutParams(dp(89), dp(40)).apply {
+                    setMargins(dp(3), dp(3), dp(3), dp(3))
+                })
+            }
+            body.addView(line)
         }
         val corner = params(-2, -2, 0)
         corner.gravity = Gravity.BOTTOM or Gravity.LEFT
+        corner.x = dp(6)
+        corner.y = dp(6)
         wm.addView(panel, corner)
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun round(color: Int, radius: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+    }
+
+    /** Меняет режим и подсвечивает его кнопку */
+    private fun select(value: String) {
+        mode = value
+        main.post {
+            for ((key, button) in buttons) {
+                button.background = round(if (key == value && value != "idle") ACTIVE else IDLE, 10)
+            }
+        }
+    }
+
+    private fun exportBase(db: Map<String, Item>) {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, "stickers-base-${System.currentTimeMillis() / 1000}.zip")
+            put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+        }
+        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw java.io.IOException("нет доступа к Загрузкам")
+        export(contentResolver.openOutputStream(uri)!!, db)
+        say("База (${db.size}) сохранена\nв папку Загрузки")
     }
 
     private fun show(rows: List<Pair<Int, String>>, marks: List<Mark> = emptyList()) = main.post {
@@ -201,6 +276,7 @@ class CaptureService : Service() {
             val now = mode
             Thread.sleep(if (now == "idle") 200L else 15L)
             try {
+                if (exportWanted) { exportWanted = false; exportBase(db) }
                 if (now != last) {
                     // берём последний кадр сразу: на неподвижном экране новых кадров не будет
                     ref = raw?.let { sample(it, sw, sh, now == "view") }
@@ -238,23 +314,24 @@ class CaptureService : Service() {
                 if (isNew) {
                     say("Читаю рынок...\nБаза: ${db.size}")
                     val result = scanPage(img, db)
+                    val readTime = seconds(time)
+                    val saveStart = SystemClock.uptimeMillis()
                     found = result.found
                     marks = result.marks
                     scanned = current
                     save(file, db)
-                    say("Видно: ${result.found}\nНовых: ${result.added}\nБаза: ${db.size}\n" +
-                        "Время: ${seconds(time)}")
+                    say("Новых: ${result.added} из ${result.found}\nВ базе: ${db.size}\n" +
+                        "Чтение $readTime, запись ${seconds(saveStart)}")
                 }
                 show(emptyList(), marks)
                 visible = true
 
                 if (now != "auto") continue
                 stuck = if (isNew) 0 else stuck + 1
-                Thread.sleep(300)
                 val scroller = ScrollService.instance
                 if (scroller == null) say("Включите спец. возможности")
                 else if (found == 0) say("Откройте рынок наклеек")
-                else if (stuck >= 3) { mode = "idle"; say("Готово: ${db.size}") }
+                else if (stuck >= 3) { select("idle"); say("Готово\nВ базе: ${db.size}") }
                 else {
                     show(emptyList()); visible = false
                     scroller.swipe(1450f * sw / W, 1300f * sh / H, 750f * sh / H)
@@ -317,8 +394,7 @@ class CaptureService : Service() {
         var stickers = 0
         var recognized = 0
         fun report(title: String) {
-            say("$title\nБаза: ${db.size}\nСтрок: ${centers.size}\n" +
-                "Значков: $stickers\nУзнано: $recognized\nВремя: ${seconds(time)}")
+            say("$title · ${seconds(time)}\nУзнано $recognized из $stickers\nВ базе: ${db.size}")
         }
 
         for ((row, cy) in centers.withIndex()) {
@@ -336,8 +412,8 @@ class CaptureService : Service() {
             val known = found.filterNotNull()
             var total = money(known.sumOf { it.min })
             if (known.isEmpty()) total = "?"
-            else if (known.size < found.size) total = "от $total"
-            result.add(cy to "$total G")
+            else total = if (known.size < found.size) "$total G + ?" else "$total G"
+            result.add(cy to total)
             // показываем сразу, не дожидаясь остальных строк
             if (!alive()) return report("Прервано: экран изменился")
             show(result.toList())

@@ -6,7 +6,11 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.*
+import java.nio.ByteBuffer
 import java.util.stream.Collectors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -209,7 +213,7 @@ private fun put(db: MutableMap<String, Item>, name: String, item: Item): Boolean
 }
 
 private val reader = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-private fun read(b: Bitmap) = Tasks.await(reader.process(InputImage.fromBitmap(b, 0)))
+private fun ocr(b: Bitmap) = Tasks.await(reader.process(InputImage.fromBitmap(b, 0)))
 
 private fun digits(img: Bitmap, left: Int, top: Int): Bitmap? {
     val w = 200
@@ -235,7 +239,7 @@ private fun digits(img: Bitmap, left: Int, top: Int): Bitmap? {
 private class Card(val name: String, val feat: Feat, val col: Int, val y: Int, val price: Bitmap?)
 
 fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Scan {
-    val words = read(img).textBlocks.flatMap { it.lines }.flatMap { it.elements }
+    val words = ocr(img).textBlocks.flatMap { it.lines }.flatMap { it.elements }
         .filter { it.boundingBox != null }
     val all = mutableListOf<Card>()
     var found = 0
@@ -265,7 +269,7 @@ fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Scan {
         cards.forEachIndexed { i, c ->
             canvas.drawBitmap(c.price!!, null, Rect(50, 130 * i + 15, 450, 130 * i + 115), null)
         }
-        for (line in read(strip).textBlocks.flatMap { it.lines }) {
+        for (line in ocr(strip).textBlocks.flatMap { it.lines }) {
             val i = (line.boundingBox ?: continue).centerY() / 130
             val text = line.text.replace(" ", "").replace(',', '.').replace('O', '0')
             if (i in cards.indices && text.matches(Regex("\\d+\\.\\d\\d"))) {
@@ -281,30 +285,72 @@ fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Scan {
     return Scan(found, added, marks)
 }
 
-fun save(file: File, db: Map<String, Item>) = DataOutputStream(file.outputStream().buffered()).use { o ->
+/** half = уменьшенная вдвое копия для выгрузки */
+private fun write(o: DataOutputStream, db: Map<String, Item>, half: Boolean) {
     o.writeInt(MAGIC)
     o.writeInt(db.size)
+    val k = if (half) 2 else 1
     for ((name, item) in db) {
+        val f = item.feat
+        val w = (f.w + k - 1) / k
+        val h = (f.h + k - 1) / k
         o.writeUTF(name)
         o.writeDouble(item.price)
-        o.writeInt(item.feat.w)
-        o.writeInt(item.feat.h)
-        item.feat.pix.forEach { o.writeInt(it) }
+        o.writeInt(w)
+        o.writeInt(h)
+        val pix = if (half) IntArray(w * h) { f.pix[it / w * k * f.w + it % w * k] } else f.pix
+        // пишем картинку целиком: по одному пикселю это в разы дольше
+        val bytes = ByteBuffer.allocate(pix.size * 4)
+        bytes.asIntBuffer().put(pix)
+        o.write(bytes.array())
     }
 }
 
-fun load(file: File): MutableMap<String, Item> {
-    val db = mutableMapOf<String, Item>()
-    if (!file.exists()) return db
-    DataInputStream(file.inputStream().buffered()).use { s ->
-        if (s.readInt() != MAGIC) return db
-        repeat(s.readInt()) {
-            val name = s.readUTF()
-            val price = s.readDouble()
-            val w = s.readInt()
-            val h = s.readInt()
-            db[name] = Item(price, Feat(w, h, IntArray(w * h) { s.readInt() }, null))
+private fun read(s: DataInputStream, scale: Int): MutableMap<String, Item> {
+    val db = LinkedHashMap<String, Item>()
+    if (s.readInt() != MAGIC) throw IOException("это не файл базы")
+    repeat(s.readInt()) {
+        val name = s.readUTF()
+        val price = s.readDouble()
+        val w = s.readInt()
+        val h = s.readInt()
+        val bytes = ByteArray(w * h * 4)
+        s.readFully(bytes)
+        var pix = IntArray(w * h)
+        ByteBuffer.wrap(bytes).asIntBuffer().get(pix)
+        if (scale > 1) {
+            val small = pix
+            pix = IntArray(w * scale * h * scale) {
+                small[it / (w * scale) / scale * w + it % (w * scale) / scale]
+            }
         }
+        db[name] = Item(price, Feat(w * scale, h * scale, pix, null))
     }
     return db
 }
+
+fun save(file: File, db: Map<String, Item>) {
+    val tmp = File(file.path + ".tmp")
+    DataOutputStream(tmp.outputStream().buffered(1 shl 16)).use { write(it, db, false) }
+    if (!tmp.renameTo(file)) throw IOException("не удалось сохранить базу")
+}
+
+fun load(file: File): MutableMap<String, Item> =
+    if (!file.exists()) LinkedHashMap()
+    else DataInputStream(file.inputStream().buffered(1 shl 16)).use { read(it, 1) }
+
+fun export(out: OutputStream, db: Map<String, Item>) {
+    ZipOutputStream(out.buffered()).use { zip ->
+        zip.putNextEntry(ZipEntry("stickers.db"))
+        val data = DataOutputStream(zip)
+        write(data, db, true)
+        data.flush()
+        zip.closeEntry()
+    }
+}
+
+fun restore(input: InputStream): MutableMap<String, Item> =
+    ZipInputStream(input.buffered()).use { zip ->
+        zip.nextEntry ?: throw IOException("это не файл базы")
+        read(DataInputStream(zip), 2)
+    }
