@@ -178,7 +178,7 @@ fun rank(f: Feat, db: Map<String, Item>): List<Pair<String, Double>> {
 
 fun match(f: Feat, db: Map<String, Item>, lessons: List<Lesson>): Guess? {
     // сначала то, что пользователь подписал сам
-    recall(f, lessons)?.let { name -> db[name]?.let { return Guess(it.price, name) } }
+    recall(f, lessons)?.let { name -> priceOf(name, db)?.let { return Guess(it, name) } }
     val fine = rank(f, db)
     val top = fine.firstOrNull() ?: return null
     if (top.second > 45) return null

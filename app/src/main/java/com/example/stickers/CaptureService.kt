@@ -22,11 +22,13 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 import kotlin.concurrent.thread
 
-class Labels(context: Context) : View(context) {
+/** Что нарисовано у строки лота: сумма слева и цена под каждой наклейкой */
+private class Line(val cy: Int, val total: String, val tags: List<Pair<Int, String>>)
+
+private class Labels(context: Context) : View(context) {
+    var lines = listOf<Line>()
     var marks = listOf<Mark>()
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.DEFAULT_BOLD
-    }
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Ios.MEDIUM }
     var screenW = 1
     var screenH = 1
 
@@ -34,19 +36,46 @@ class Labels(context: Context) : View(context) {
         val at = IntArray(2)
         getLocationOnScreen(at)
         val k = screenH.toFloat() / H
+        val kx = screenW.toFloat() / W
+        fun pill(left: Float, top: Float, right: Float, bottom: Float) {
+            paint.color = Color.rgb(28, 28, 30)
+            c.drawRoundRect(left, top, right, bottom, (bottom - top) / 2, (bottom - top) / 2, paint)
+        }
+        for (line in lines) {
+            val cy = line.cy * k - at[1]
+            paint.textAlign = Paint.Align.RIGHT
+            paint.textSize = 30 * k
+            val x = 1410 * kx - at[0]
+            pill(x - paint.measureText(line.total) - 20 * k, cy - 27 * k, x + 20 * k, cy + 27 * k)
+            paint.color = if (line.total == "?") Ios.GRAY else Ios.GOLD
+            c.drawText(line.total, x, cy + 11 * k, paint)
+
+            paint.textAlign = Paint.Align.CENTER
+            paint.textSize = 21 * k
+            for ((slot, text) in line.tags) {
+                val mid = slot * kx - at[0]
+                val half = minOf(paint.measureText(text) / 2 + 7 * k, 34 * kx)
+                pill(mid - half, cy + 32 * k, mid + half, cy + 57 * k)
+                paint.color = if (text == "?") Ios.GRAY else Color.WHITE
+                c.drawText(text, mid, cy + 52 * k, paint)
+            }
+        }
         paint.textAlign = Paint.Align.CENTER
         paint.textSize = 50 * k
         for (m in marks) {
-            paint.color = if (m.known) Color.rgb(70, 230, 90) else Color.rgb(255, 60, 60)
-            c.drawText(if (m.known) "✓" else "✗",
-                m.x.toFloat() * screenW / W - at[0], (m.y + 18) * k - at[1], paint)
+            paint.color = if (m.known) Ios.GREEN else Ios.RED
+            c.drawText(if (m.known) "✓" else "✗", m.x * kx - at[0], (m.y + 18) * k - at[1], paint)
         }
     }
 }
 
 private class Seen(val sig: IntArray, val feat: Feat?, val price: Guess?)
 
-private class Row(val cy: Int, val text: String, val slots: List<Seen>)
+private class Slot(val x: Int, val seen: Seen)
+
+private class Row(val cy: Int, val text: String, val slots: List<Slot>) {
+    fun moved(dy: Int) = Row(cy + dy, text, slots)
+}
 
 class CaptureService : Service() {
     @Volatile private var mode = "idle"
@@ -58,7 +87,7 @@ class CaptureService : Service() {
     private lateinit var status: TextView
     private val main = Handler(Looper.getMainLooper())
     private val cache = ArrayList<Seen>()
-    private val chips = ArrayList<TextView>()
+    private val chips = ArrayList<View>()
     private val lessons = CopyOnWriteArrayList<Lesson>()
     @Volatile private var db: MutableMap<String, Item> = LinkedHashMap()
     private var picker: Picker? = null
@@ -67,8 +96,7 @@ class CaptureService : Service() {
     private var screenH = 1
     private val buttons = HashMap<String, TextView>()
     @Volatile private var exportWanted = false
-    private val IDLE = Color.rgb(58, 55, 88)
-    private val ACTIVE = Color.rgb(112, 92, 210)
+    private var rows = listOf<Row>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -117,16 +145,12 @@ class CaptureService : Service() {
 
         panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = round(Color.rgb(24, 22, 40), 16)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = round(Ios.SHEET, 22)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
         }
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val title = TextView(this).apply {
-            text = "Цены наклеек  ▾"
-            setTextColor(Color.rgb(255, 211, 107))
-            typeface = Typeface.DEFAULT_BOLD
-            textSize = 13f
-            setPadding(dp(4), dp(2), dp(4), dp(4))
+        val title = label("Цены наклеек  ▾", 14f).apply {
+            setPadding(dp(4), 0, dp(4), dp(4))
             setOnClickListener {
                 val hide = body.visibility == View.VISIBLE
                 body.visibility = if (hide) View.GONE else View.VISIBLE
@@ -135,10 +159,7 @@ class CaptureService : Service() {
         }
         panel.addView(title)
         panel.addView(body)
-        status = TextView(this).apply {
-            setTextColor(Color.rgb(220, 220, 235)); textSize = 12f
-            setPadding(dp(4), 0, dp(4), dp(4))
-        }
+        status = label("", 12f, Ios.GRAY).apply { setPadding(dp(4), 0, dp(4), dp(6)) }
         body.addView(status, LinearLayout.LayoutParams(dp(184), -2))
 
         val actions = listOf(listOf("Скан" to "scan", "Авто" to "auto"),
@@ -147,12 +168,9 @@ class CaptureService : Service() {
         for (pair in actions) {
             val line = LinearLayout(this)
             for ((name, value) in pair) {
-                val button = TextView(this).apply {
-                    text = name
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.WHITE)
-                    textSize = if (value == "export") 11f else 14f
-                    background = round(IDLE, 10)
+                val color = if (value == "exit") Ios.RED else if (value == "export") Ios.BLUE else Color.WHITE
+                val button = label(name, if (value == "export") 11f else 15f, color).apply {
+                    background = round(Ios.CONTROL, 12)
                     setOnClickListener {
                         when (value) {
                             "exit" -> stopSelf()
@@ -175,19 +193,12 @@ class CaptureService : Service() {
         wm.addView(panel, corner)
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
-    private fun round(color: Int, radius: Int) = GradientDrawable().apply {
-        setColor(color)
-        cornerRadius = dp(radius).toFloat()
-    }
-
     /** Меняет режим и подсвечивает его кнопку */
     private fun select(value: String) {
         mode = value
         main.post {
             for ((key, button) in buttons) {
-                button.background = round(if (key == value && value != "idle") ACTIVE else IDLE, 10)
+                button.background = round(if (key == value && value != "idle") Ios.BLUE else Ios.CONTROL, 12)
             }
         }
     }
@@ -203,33 +214,41 @@ class CaptureService : Service() {
         say("База (${db.size}) сохранена\nв папку Загрузки")
     }
 
-    private fun show(rows: List<Row>, marks: List<Mark> = emptyList()) = main.post {
-        labels.marks = marks
-        labels.invalidate()
-        while (chips.size > rows.size) wm.removeView(chips.removeAt(chips.size - 1))
-        rows.forEachIndexed { i, row -> chip(i, row) }
+    private fun short(price: Double?) = when {
+        price == null -> "?"
+        price >= 10000 -> "%.1fk".format(price / 1000)
+        price >= 100 -> "%.0f".format(price)
+        else -> "%.2f".format(price)
     }
 
-    /** Цена строки: отдельное маленькое окно, нажатие открывает выбор наклейки */
-    private fun chip(i: Int, row: Row) {
+    /** still = список стоит, значит по сумме можно нажимать */
+    private fun show(rows: List<Row>, marks: List<Mark> = emptyList(), still: Boolean = true) {
+        // только строки, которые сейчас видны в списке
+        val visible = rows.filter { it.cy in 475..1330 }
+        main.post {
+            labels.marks = marks
+            labels.lines = visible.map { row ->
+                Line(row.cy, row.text, row.slots.map { it.x to short(it.seen.price?.price) })
+            }
+            labels.invalidate()
+            val targets = if (still) visible else emptyList()
+            while (chips.size > targets.size) wm.removeView(chips.removeAt(chips.size - 1))
+            targets.forEachIndexed { i, row -> target(i, row) }
+        }
+    }
+
+    /** Невидимая кнопка только поверх суммы, чтобы не мешать листать список */
+    private fun target(i: Int, row: Row) {
         val k = screenH.toFloat() / H
-        val height = (60 * k).toInt()
-        val p = params(-2, height, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        val height = (64 * k).toInt()
+        val p = params(200 * screenW / W, height, WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
-        p.gravity = Gravity.TOP or Gravity.RIGHT
-        p.x = screenW - 1430 * screenW / W
+        p.gravity = Gravity.TOP or Gravity.LEFT
+        p.x = 1225 * screenW / W
         p.y = (row.cy * k).toInt() - height / 2
         p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         val old = chips.getOrNull(i)
-        val view = old ?: TextView(this).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = round(Color.rgb(22, 20, 36), 8)
-        }
-        view.setTextSize(TypedValue.COMPLEX_UNIT_PX, 32 * k)
-        view.setPadding((18 * k).toInt(), 0, (18 * k).toInt(), 0)
-        view.setTextColor(if (row.text == "?") Color.LTGRAY else Color.rgb(255, 211, 107))
-        view.text = row.text
+        val view = old ?: View(this)
         view.setOnClickListener { openPicker(row) }
         if (old == null) { chips.add(view); wm.addView(view, p) } else wm.updateViewLayout(view, p)
     }
@@ -238,8 +257,8 @@ class CaptureService : Service() {
         if (picker != null) return
         picking = true
         show(emptyList())
-        val icons = row.slots.mapNotNull { it.feat }
-        val view = Picker(this, db, icons, row.slots.map { it.price?.name }.toMutableList(),
+        val icons = row.slots.mapNotNull { it.seen.feat }
+        val view = Picker(this, db, icons, row.slots.map { it.seen.price?.name }.toMutableList(),
             ::learn, { recall(it, lessons) }, ::closePicker)
         // это окно берёт фокус, чтобы работала клавиатура
         val p = WindowManager.LayoutParams(-1, -1,
@@ -269,15 +288,13 @@ class CaptureService : Service() {
 
     private fun say(text: String) = main.post { status.text = text }
 
-    /** Быстрая проба экрана там, где нет наших меток цен */
-    private fun sample(img: Bitmap, sw: Int, sh: Int, view: Boolean): IntArray {
-        val x0 = if (view) 1440 else 580
-        val y0 = if (view) 440 else 140
-        val nx = ((if (view) 2300 else 2330) - x0) / 12
-        val ny = ((if (view) 1370 else 1500) - y0) / 8
+    /** Быстрая проба экрана рынка */
+    private fun sample(img: Bitmap, sw: Int, sh: Int): IntArray {
+        val nx = (2330 - 580) / 12
+        val ny = (1500 - 140) / 8
         return IntArray(nx * ny) {
-            val x = (x0 + it % nx * 12) * sw / W
-            val y = (y0 + it / nx * 8) * sh / H
+            val x = (580 + it % nx * 12) * sw / W
+            val y = (140 + it / nx * 8) * sh / H
             Color.green(img.getPixel(x, y))
         }
     }
@@ -313,6 +330,38 @@ class CaptureService : Service() {
         var stuck = 0
         var found = 0
 
+        var anchor: IntArray? = null
+        var offset = 0
+
+        fun profile(img: Bitmap): IntArray {
+            val xs = IntArray(TRACK_X.size) { TRACK_X[it] * sw / W }
+            return IntArray(TRACK_ROWS * xs.size) {
+                Color.green(img.getPixel(xs[it % xs.size], (TRACK_TOP + it / xs.size * TRACK_STEP) * sh / H))
+            }
+        }
+
+        /** Двигает цены вслед за списком. true = экран изменился */
+        fun track(img: Bitmap): Boolean {
+            val current = profile(img)
+            val from = anchor
+            if (from == null) { anchor = current; offset = 0; return true }
+            val s = shift(from, current)
+            if (s.error > 18) {
+                // другой экран или слишком резкий рывок: убираем всё
+                anchor = current; offset = 0; rows = emptyList(); show(rows, still = false)
+                return true
+            }
+            if (s.dy == offset) return false
+            offset = s.dy
+            if (abs(offset) > 160) {
+                rows = rows.map { it.moved(offset) }
+                anchor = current
+                offset = 0
+            }
+            show(rows.map { it.moved(offset) }, still = false)
+            return true
+        }
+
         /** Берёт свежий кадр и замечает, что экран сдвинулся */
         fun poll() {
             if (picking) return
@@ -321,7 +370,15 @@ class CaptureService : Service() {
                 val bitmap = raw ?: Bitmap.createBitmap(plane.rowStride / plane.pixelStride, sh,
                     Bitmap.Config.ARGB_8888).also { raw = it }
                 bitmap.copyPixelsFromBuffer(plane.buffer)
-                val current = sample(bitmap, sw, sh, mode == "view")
+                if (mode == "view") {
+                    if (track(bitmap)) {
+                        changed = SystemClock.uptimeMillis()
+                        done = false
+                        moves++
+                    }
+                    return
+                }
+                val current = sample(bitmap, sw, sh)
                 val old = ref
                 if (old == null || moved(old, current)) {
                     ref = current
@@ -334,6 +391,7 @@ class CaptureService : Service() {
         }
 
         var paused = false
+
         while (running) {
             if (picking) {
                 // пока открыт выбор, кадры выбрасываем
@@ -349,17 +407,19 @@ class CaptureService : Service() {
                 if (exportWanted) { exportWanted = false; exportBase(db) }
                 if (now != last) {
                     // берём последний кадр сразу: на неподвижном экране новых кадров не будет
-                    ref = raw?.let { sample(it, sw, sh, now == "view") }
+                    ref = raw?.let { sample(it, sw, sh) }
+                    anchor = if (now == "view") raw?.let { profile(it) } else null
+                    offset = 0
                     changed = SystemClock.uptimeMillis()
                     scanned = null; done = false; stuck = 0; last = now; moves = 0
-                    cache.clear(); show(emptyList()); visible = false
+                    cache.clear(); rows = emptyList(); show(rows); visible = false
                 }
                 poll()
                 if (now == "idle" || done) continue
                 val time = SystemClock.uptimeMillis()
                 val source = raw
                 val current = ref
-                if (source == null || current == null) {
+                if (source == null || (now != "view" && current == null)) {
                     if (time - reported > 1000) { say("Нет кадров с экрана"); reported = time }
                     continue
                 }
@@ -374,13 +434,16 @@ class CaptureService : Service() {
                 done = true
                 val img = Bitmap.createScaledBitmap(Bitmap.createBitmap(source, 0, 0, sw, sh), W, H, true)
                 if (now == "view") {
+                    // строки переводим в нынешнее положение, чтобы считать от него
+                    rows = rows.map { it.moved(offset) }
+                    anchor = profile(source)
+                    offset = 0
                     val start = moves
-                    visible = true
                     prices(img, db) { poll(); running && !picking && mode == now && moves == start }
                     continue
                 }
                 val before = scanned
-                val isNew = before == null || moved(before, current)
+                val isNew = before == null || moved(before, current!!)
                 if (isNew) {
                     say("Читаю рынок...\nБаза: ${db.size}")
                     val result = scanPage(img, db)
@@ -461,6 +524,8 @@ class CaptureService : Service() {
         }
 
         val result = mutableListOf<Row>()
+        // пока считаем, старые цены остаются на своих строках
+        val old = rows
         var stickers = 0
         var recognized = 0
         fun report(title: String) {
@@ -468,7 +533,7 @@ class CaptureService : Service() {
         }
 
         for ((row, cy) in centers.withIndex()) {
-            val found = mutableListOf<Seen>()
+            val found = mutableListOf<Slot>()
             for (x in listOf(1490, 1558, 1627, 1695)) {
                 report("Считаю строку ${row + 1}")
                 if (!alive()) return report("Прервано: экран изменился")
@@ -476,18 +541,21 @@ class CaptureService : Service() {
                 if (seen.feat == null) continue
                 stickers++
                 if (seen.price != null) recognized++
-                found.add(seen)
+                found.add(Slot(x, seen))
             }
             if (found.isEmpty()) continue
-            val known = found.mapNotNull { it.price }
+            val known = found.mapNotNull { it.seen.price }
             var total = money(known.sumOf { it.price })
             if (known.isEmpty()) total = "?"
             else total = if (known.size < found.size) "$total G + ?" else "$total G"
             result.add(Row(cy, total, found))
             // показываем сразу, не дожидаясь остальных строк
             if (!alive()) return report("Прервано: экран изменился")
-            show(result.toList())
+            rows = result + old.filter { it.cy > cy + 60 }
+            show(rows)
         }
+        rows = result
+        show(rows)
         report("Готово")
         if (result.isNotEmpty()) say("Готово · ${seconds(time)}\nУзнано $recognized из $stickers\nНажмите на цену,\nчтобы исправить")
     }
