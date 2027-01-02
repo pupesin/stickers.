@@ -164,12 +164,13 @@ class CaptureService : Service() {
 
         val actions = listOf(listOf("Скан" to "scan", "Авто" to "auto"),
             listOf("Цены" to "view", "Стоп" to "idle"),
-            listOf("Сохранить базу" to "export", "Закрыть" to "exit"))
+            listOf("Обновить цены" to "update", "Сохранить базу" to "export"),
+            listOf("Закрыть" to "exit"))
         for (pair in actions) {
             val line = LinearLayout(this)
             for ((name, value) in pair) {
                 val color = if (value == "exit") Ios.RED else if (value == "export") Ios.BLUE else Color.WHITE
-                val button = label(name, if (value == "export") 11f else 15f, color).apply {
+                val button = label(name, if (name.length > 7) 11f else 15f, color).apply {
                     background = round(Ios.CONTROL, 12)
                     setOnClickListener {
                         when (value) {
@@ -180,7 +181,7 @@ class CaptureService : Service() {
                     }
                 }
                 buttons[value] = button
-                line.addView(button, LinearLayout.LayoutParams(dp(89), dp(40)).apply {
+                line.addView(button, LinearLayout.LayoutParams(dp(if (pair.size == 1) 184 else 89), dp(40)).apply {
                     setMargins(dp(3), dp(3), dp(3), dp(3))
                 })
             }
@@ -446,20 +447,22 @@ class CaptureService : Service() {
                 val isNew = before == null || moved(before, current!!)
                 if (isNew) {
                     say("Читаю рынок...\nБаза: ${db.size}")
-                    val result = scanPage(img, db)
+                    val result = scanPage(img, db, now == "update")
                     val readTime = seconds(time)
                     val saveStart = SystemClock.uptimeMillis()
                     found = result.found
                     marks = result.marks
                     scanned = current
                     save(file, db)
-                    say("Новых: ${result.added} из ${result.found}\nВ базе: ${db.size}\n" +
+                    val count = if (now == "update") "Обновлено цен: ${result.updated}"
+                        else "Новых: ${result.added}"
+                    say("$count из ${result.found}\nВ базе: ${db.size}\n" +
                         "Чтение $readTime, запись ${seconds(saveStart)}")
                 }
                 show(emptyList(), marks)
                 visible = true
 
-                if (now != "auto") continue
+                if (now != "auto" && now != "update") continue
                 stuck = if (isNew) 0 else stuck + 1
                 val scroller = ScrollService.instance
                 if (scroller == null) say("Включите спец. возможности")
@@ -511,17 +514,7 @@ class CaptureService : Service() {
     /** Ищет строки по кнопкам КУПИТЬ и считает 4 слота по отдельности */
     private fun prices(img: Bitmap, db: Map<String, Item>, alive: () -> Boolean) {
         val time = SystemClock.uptimeMillis()
-        val centers = mutableListOf<Int>()
-        var run = 0
-        for (y in 430..1380) {
-            val c = img.getPixel(2050, y)
-            if (abs(Color.red(c) - 135) + abs(Color.green(c) - 153) + abs(Color.blue(c) - 200) < 60) {
-                run++
-                continue
-            }
-            if (run > 66) centers.add(y - run / 2)
-            run = 0
-        }
+        val centers = priceRows(img)
 
         val result = mutableListOf<Row>()
         // пока считаем, старые цены остаются на своих строках

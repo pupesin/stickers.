@@ -28,7 +28,7 @@ internal class Variant(val w: Int, val h: Int, val pix: IntArray, val near: Bool
 
 class Item(val price: Double, val feat: Feat)
 class Mark(val x: Int, val y: Int, val known: Boolean)
-class Scan(val found: Int, val added: Int, val marks: List<Mark>)
+class Scan(val found: Int, val added: Int, val updated: Int, val marks: List<Mark>)
 class Guess(val price: Double, val name: String)
 
 private fun diff(a: Int, b: Int) = abs(Color.red(a) - Color.red(b)) +
@@ -149,6 +149,33 @@ private fun cost(f: Feat, v: Variant, ox: Int, oy: Int, step: Int): Double {
 private class Rough(val cost: Double, val name: String, val item: Item, val dx: Int, val dy: Int)
 
 /** Названия из базы, от самого похожего на значок */
+/**
+ * Где в списке лотов стоят строки. Ищем жёлтую цену справа: она есть и там,
+ * где вместо «Купить» стоит «Отмена» или лот уже продан
+ */
+fun priceRows(img: Bitmap): List<Int> {
+    val hsv = FloatArray(3)
+    val line = IntArray(160)
+    val rows = mutableListOf<Int>()
+    var first = -1
+    var last = -1
+    for (y in 440..1375) {
+        img.getPixels(line, 0, 160, 1840, y, 160, 1)
+        val gold = line.count {
+            Color.colorToHSV(it, hsv)
+            hsv[0] in 20f..60f && hsv[1] in 0.2f..0.8f && hsv[2] > 0.5f
+        }
+        if (gold >= 3) {
+            if (first < 0) first = y
+            last = y
+        } else if (first >= 0 && y - last > 3) {
+            if (last - first in 16..40) rows.add((first + last) / 2)
+            first = -1
+        }
+    }
+    return rows
+}
+
 fun rank(f: Feat, db: Map<String, Item>): List<Pair<String, Double>> {
     // считаем на всех ядрах процессора
     val rough = db.entries.map { it.key to it.value }.parallelStream().map { (name, item) ->
@@ -223,6 +250,16 @@ private fun put(db: MutableMap<String, Item>, name: String, item: Item): Boolean
 private val reader = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 private fun ocr(b: Bitmap) = Tasks.await(reader.process(InputImage.fromBitmap(b, 0)))
 
+/** Меняет только цену у той наклейки, что уже в базе. Картинка остаётся прежней */
+private fun reprice(db: MutableMap<String, Item>, name: String, price: Double, feat: Feat): Boolean {
+    val n = norm(name)
+    val key = db.entries.firstOrNull { (key, value) ->
+        norm(key) == n && (!isCut(name) || same(feat, value.feat))
+    }?.key ?: return false
+    db[key] = Item(price, db.getValue(key).feat)
+    return true
+}
+
 private fun digits(img: Bitmap, left: Int, top: Int): Bitmap? {
     val w = 200
     val h = 50
@@ -246,7 +283,7 @@ private fun digits(img: Bitmap, left: Int, top: Int): Bitmap? {
 
 private class Card(val name: String, val feat: Feat, val col: Int, val y: Int, val price: Bitmap?)
 
-fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Scan {
+fun scanPage(img: Bitmap, db: MutableMap<String, Item>, onlyPrices: Boolean = false): Scan {
     val words = ocr(img).textBlocks.flatMap { it.lines }.flatMap { it.elements }
         .filter { it.boundingBox != null }
     val all = mutableListOf<Card>()
@@ -268,6 +305,7 @@ fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Scan {
     }
 
     var added = 0
+    var updated = 0
     val done = mutableSetOf<Card>()
     val cards = all.filter { it.price != null }
     if (cards.isNotEmpty()) {
@@ -281,16 +319,22 @@ fun scanPage(img: Bitmap, db: MutableMap<String, Item>): Scan {
             val i = (line.boundingBox ?: continue).centerY() / 130
             val text = line.text.replace(" ", "").replace(',', '.').replace('O', '0')
             if (i in cards.indices && text.matches(Regex("\\d+\\.\\d\\d"))) {
-                if (put(db, cards[i].name, Item(text.toDouble(), cards[i].feat))) added++
-                done.add(cards[i])
+                val card = cards[i]
+                if (onlyPrices) {
+                    if (reprice(db, card.name, text.toDouble(), card.feat)) { updated++; done.add(card) }
+                } else {
+                    if (put(db, card.name, Item(text.toDouble(), card.feat))) added++
+                    done.add(card)
+                }
             }
         }
     }
 
     val marks = all.map { c ->
-        Mark(c.col, c.y, c in done || (!isCut(c.name) && db.keys.any { norm(it) == norm(c.name) }))
+        Mark(c.col, c.y, c in done ||
+            (!onlyPrices && !isCut(c.name) && db.keys.any { norm(it) == norm(c.name) }))
     }
-    return Scan(found, added, marks)
+    return Scan(found, added, updated, marks)
 }
 
 /** half = уменьшенная вдвое копия для выгрузки */
